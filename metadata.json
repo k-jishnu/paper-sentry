@@ -1,0 +1,6 @@
+{
+  "name": "PAPER-SENTRY",
+  "description": "Event-driven, self-healing supply chain command center for Dunder Mifflin integrating Cloud Telemetry, Network Packet Reconciliation, Data Science Risk Scoring, and Agentic AI Dispatch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
