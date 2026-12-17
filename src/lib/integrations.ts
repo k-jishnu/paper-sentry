@@ -30,11 +30,11 @@ export interface CloudSyncInfo {
 }
 
 const BRANCH_DEFAULT_SKU: Record<string, string> = {
-  SCR: 'Dunder Mifflin 20lb Copy Paper',
-  STM: '10,000 Reams Premium Bond',
-  UTC: 'High-Gloss Brochure Stock',
-  NSH: 'Sabre Printer Paper (Palette B)',
-  AKR: 'Dunder Mifflin Recycled Copy 20lb',
+  BLR: 'JK Copier A4 75gsm',
+  MUM: 'BILT Royal Bond A4 80gsm',
+  DEL: 'TNPL Recycled Copy 70gsm',
+  HYD: 'JK Cedar Executive 90gsm',
+  CCU: 'Trident Spectra Glossy Stock',
 };
 
 type EnvRecord = Record<string, string | undefined>;
@@ -358,14 +358,24 @@ async function upsertOrSyncByKey(
   return { ok: false, error };
 }
 
+let lastBranchesSnapshot: Branch[] = [];
+let lastInventorySnapshot: WarehouseInventoryRecord[] = [];
+
 /**
- * Upserts all 5 Dunder Mifflin branches into `public.branches`:
+ * Upserts all 5 regional hubs into `public.branches`:
  * code, name, lat, lng, paper_inventory, daily_burn_rate, reorder_point, standby_trucks
  */
 export async function upsertBranchesToSupabase(
   branches: Branch[],
   inventoryRecords: WarehouseInventoryRecord[] = []
 ): Promise<boolean> {
+  if (branches.length > 0) {
+    lastBranchesSnapshot = branches;
+  }
+  if (inventoryRecords.length > 0) {
+    lastInventorySnapshot = inventoryRecords;
+  }
+
   const client = getSupabaseClient();
   if (!client || branches.length === 0 || branchSyncInFlight) return false;
   branchSyncInFlight = true;
@@ -408,8 +418,12 @@ export async function upsertBranchesToSupabase(
  */
 export async function upsertShipmentsToSupabase(
   shipments: Shipment[],
-  options: { isBackgroundTick?: boolean } = {}
+  options: { isBackgroundTick?: boolean; branches?: Branch[] } = {}
 ): Promise<boolean> {
+  if (options.branches && options.branches.length > 0) {
+    lastBranchesSnapshot = options.branches;
+  }
+
   const client = getSupabaseClient();
   if (!client || shipments.length === 0) return false;
   if (options.isBackgroundTick && (shipmentTickHalted || shipmentSyncInFlight)) {
@@ -441,7 +455,17 @@ export async function upsertShipmentsToSupabase(
       packet_seq: s.packet_seq,
     }));
 
-    const { ok, error } = await upsertOrSyncByKey(client, 'shipments', 'id', rows);
+    let { ok, error } = await upsertOrSyncByKey(client, 'shipments', 'id', rows);
+
+    // Recover automatically if parent branches (BLR/MUM/DEL/HYD/CCU) were not seeded yet (23503 FK)
+    const errCode = (error as { code?: string } | null)?.code;
+    if (!ok && errCode === '23503' && lastBranchesSnapshot.length > 0) {
+      await upsertBranchesToSupabase(lastBranchesSnapshot, lastInventorySnapshot);
+      const retry = await upsertOrSyncByKey(client, 'shipments', 'id', rows);
+      ok = retry.ok;
+      error = retry.error;
+    }
+
     if (!ok && error) {
       if (isPermissionDeniedError(error)) {
         shipmentTickHalted = true;
@@ -471,11 +495,11 @@ export interface InventorySyncResult {
 function buildWarehouseInventoryRow(rec: WarehouseInventoryRecord): Record<string, unknown> {
   return {
     branch_code: rec.branch_id,
-    sku: BRANCH_DEFAULT_SKU[rec.branch_id] ?? 'Dunder Mifflin 20lb Copy Paper',
+    sku: BRANCH_DEFAULT_SKU[rec.branch_id] ?? 'JK Copier A4 75gsm',
     current_reams: rec.current_reams,
     daily_burn_rate: rec.daily_burn_rate,
     reorder_point: rec.reorder_point_reams,
-    unit_cost: Number((rec.unit_holding_cost * 10).toFixed(2)),
+    unit_cost: Number((rec.unit_holding_cost * 65).toFixed(2)),
   };
 }
 
@@ -549,12 +573,24 @@ export async function fetchWarehouseInventoryFromSupabase(
     }
     missingAnonGrants.delete('warehouse_inventory');
 
-    // Populate empty table automatically with all 5 branch inventory rows
-    if (!data || data.length === 0) {
-      const synced = await syncWarehouseInventoryToSupabase(fallbackRecords);
-      return synced
-        ? { records: fallbackRecords, source: 'supabase' }
-        : { records: fallbackRecords, source: 'local', note: 'Local fallback (seed error)' };
+    // Populate empty or incomplete table automatically with all 5 active hub inventory rows
+    const existingCodes = new Set(
+      ((data ?? []) as Record<string, unknown>[]).map((r) =>
+        String(r.branch_code ?? '').toUpperCase()
+      )
+    );
+    const missingAnyBranch = fallbackRecords.some((fb) => !existingCodes.has(fb.branch_id));
+
+    if (!data || data.length === 0 || missingAnyBranch) {
+      const missingRows = fallbackRecords.filter((fb) => !existingCodes.has(fb.branch_id));
+      const synced = await syncWarehouseInventoryToSupabase(
+        missingRows.length > 0 ? missingRows : fallbackRecords
+      );
+      if (!data || data.length === 0) {
+        return synced
+          ? { records: fallbackRecords, source: 'supabase' }
+          : { records: fallbackRecords, source: 'local', note: 'Local fallback (seed error)' };
+      }
     }
 
     const mapped: WarehouseInventoryRecord[] = fallbackRecords.map((fb) => {
@@ -562,13 +598,13 @@ export async function fetchWarehouseInventoryFromSupabase(
         (r) => String(r.branch_code ?? '').toUpperCase() === fb.branch_id
       );
       if (!row) return fb;
-      const unitCost = Number(row.unit_cost ?? fb.unit_holding_cost * 10);
+      const unitCost = Number(row.unit_cost ?? fb.unit_holding_cost * 65);
       return {
         ...fb,
         current_reams: Number(row.current_reams ?? fb.current_reams),
         daily_burn_rate: Number(row.daily_burn_rate ?? fb.daily_burn_rate),
         reorder_point_reams: Number(row.reorder_point ?? fb.reorder_point_reams),
-        unit_holding_cost: unitCost > 0 ? Number((unitCost / 10).toFixed(2)) : fb.unit_holding_cost,
+        unit_holding_cost: unitCost > 0 ? Number((unitCost / 65).toFixed(2)) : fb.unit_holding_cost,
         last_synced_at: new Date().toISOString(),
       };
     });
@@ -601,8 +637,8 @@ export async function fetchRestockRecommendationsFromSupabase(): Promise<Restock
     missingAnonGrants.delete('restock_recommendations');
 
     return (data as Record<string, unknown>[]).map((row, idx) => ({
-      id: `RST-${idx}-${String(row.branch_code ?? 'SCR')}`,
-      branch_id: String(row.branch_code ?? 'SCR'),
+      id: `RST-${idx}-${String(row.branch_code ?? 'BLR')}`,
+      branch_id: String(row.branch_code ?? 'BLR'),
       branch_name: String(row.sku ?? ''),
       current_reams: 0,
       days_of_supply: Number(row.predicted_days_left ?? 0),
@@ -633,7 +669,7 @@ export async function persistRestockRecommendationToSupabase(
   try {
     const { error } = await client.from('restock_recommendations').insert({
       branch_code: rec.branch_id,
-      sku: BRANCH_DEFAULT_SKU[rec.branch_id] ?? 'Dunder Mifflin 20lb Copy Paper',
+      sku: BRANCH_DEFAULT_SKU[rec.branch_id] ?? 'JK Copier A4 75gsm',
       predicted_days_left: rec.days_of_supply,
       recommended_qty: rec.recommended_reams,
       status: rec.status,

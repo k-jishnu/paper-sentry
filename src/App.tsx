@@ -30,6 +30,7 @@ import { evaluateShipmentRisk } from './lib/mlRiskEngine';
 import {
   createInitialBranches,
   createInitialShipments,
+  fetchOsrmDrivingRoute,
   interpolateAlongRoute,
 } from './lib/mockData';
 import { computeFleetPacketIntegrity, processNetworkTick } from './lib/networkEngine';
@@ -41,6 +42,7 @@ import {
   ShipmentStatus,
   TelemetryHistoryPoint,
   TelemetryPacket,
+  ThemeMode,
   WarehouseInventoryRecord,
 } from './lib/types';
 
@@ -49,7 +51,22 @@ const LazySupplyChainMap = React.lazy(() => import('./components/SupplyChainMap'
 
 type SidebarTab = 'telemetry' | 'agent' | 'chaos' | 'inventory';
 
+const THEME_STORAGE_KEY = 'paper_sentry_theme';
+
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return 'dark';
+}
+
 export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [branches, setBranches] = useState<Branch[]>(() => createInitialBranches());
   const [shipments, setShipments] = useState<Shipment[]>(() => createInitialShipments());
   const [selectedShipmentId, setSelectedShipmentId] = useState<string>('trk100');
@@ -65,12 +82,26 @@ export default function App() {
   const [warehouseInventory, setWarehouseInventory] = useState<WarehouseInventoryRecord[]>(() =>
     createInitialWarehouseInventory(createInitialBranches())
   );
-  const [selectedBranchId, setSelectedBranchId] = useState<string>('SCR');
+  const [selectedBranchId, setSelectedBranchId] = useState<string>('BLR');
   const [demandSurgePct, setDemandSurgePct] = useState<number>(0);
   const [leadTimeDaysOverride, setLeadTimeDaysOverride] = useState<number | null>(null);
   const [inventorySyncSource, setInventorySyncSource] = useState<'supabase' | 'local'>('local');
   const [inventorySyncNote, setInventorySyncNote] = useState<string | undefined>(undefined);
   const [restockLogs, setRestockLogs] = useState<RestockRecommendation[]>([]);
+
+  // Sync Tailwind dark class + persist chosen theme in localStorage
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   const branchesRef = useRef(branches);
   branchesRef.current = branches;
@@ -80,6 +111,45 @@ export default function App() {
 
   const warehouseInventoryRef = useRef(warehouseInventory);
   warehouseInventoryRef.current = warehouseInventory;
+
+  const initialBootstrapDoneRef = useRef(false);
+  const [selfHealingCooldownActive, setSelfHealingCooldownActive] = useState<boolean>(false);
+  const selfHealingBadgeTimerRef = useRef<number | null>(null);
+
+  const hydrateFleetOsrmRoutes = useCallback(async (targetShipments: Shipment[]) => {
+    const resolvedRoutes = await Promise.all(
+      targetShipments.map(async (s) => {
+        const start = s.plannedRoute[0];
+        const end = s.plannedRoute[s.plannedRoute.length - 1];
+        if (!start || !end) return { id: s.id, route: null };
+        const osrmRoute = await fetchOsrmDrivingRoute(start, end);
+        return { id: s.id, route: osrmRoute };
+      })
+    );
+
+    const routeById = new Map(
+      resolvedRoutes.filter((r) => r.route && r.route.length > 1).map((r) => [r.id, r.route!])
+    );
+    if (routeById.size === 0) return;
+
+    setShipments((prev) =>
+      prev.map((s) => {
+        const osrmRoute = routeById.get(s.id);
+        if (!osrmRoute) return s;
+        const pos = interpolateAlongRoute(
+          s.reroutedByAgent && s.alternateRoute ? s.alternateRoute : osrmRoute,
+          s.routeProgress
+        );
+        return {
+          ...s,
+          plannedRoute: osrmRoute,
+          lat: s.reroutedByAgent ? s.lat : pos.lat,
+          lng: s.reroutedByAgent ? s.lng : pos.lng,
+          headingDeg: s.reroutedByAgent ? s.headingDeg : pos.headingDeg,
+        };
+      })
+    );
+  }, []);
 
   const syncAllEntitiesToSupabase = useCallback(
     async (options: { forceInventoryUpsert?: boolean } = {}) => {
@@ -104,10 +174,9 @@ export default function App() {
       });
       setBranches(syncedBranches);
 
-      await Promise.all([
-        upsertBranchesToSupabase(syncedBranches, invResult.records),
-        upsertShipmentsToSupabase(currentShipments),
-      ]);
+      // Must await parent `branches` before child `shipments` to satisfy shipments_origin_branch_fkey
+      await upsertBranchesToSupabase(syncedBranches, invResult.records);
+      await upsertShipmentsToSupabase(currentShipments, { branches: syncedBranches });
 
       if (recs.length > 0) {
         setRestockLogs(recs);
@@ -116,15 +185,17 @@ export default function App() {
     []
   );
 
-  // On app load: verify Supabase across all 6 tables, then sync branches, warehouse stock, and shipments
+  // On app load: verify Supabase across all 6 tables, hydrate OSRM Indian highway geometry, and sync parent->child
   useEffect(() => {
     const unsubscribe = subscribeCloudSyncStatus(setCloudSync);
+    void hydrateFleetOsrmRoutes(shipmentsRef.current);
     void (async () => {
       await verifySupabaseConnection();
       await syncAllEntitiesToSupabase({ forceInventoryUpsert: false });
+      initialBootstrapDoneRef.current = true;
     })();
     return unsubscribe;
-  }, [syncAllEntitiesToSupabase]);
+  }, [syncAllEntitiesToSupabase, hydrateFleetOsrmRoutes]);
 
   const autoHealTimerRef = useRef<Map<string, number>>(new Map());
 
@@ -161,10 +232,61 @@ export default function App() {
     setShipments(updatedShipments);
     setAgentActions((prev) => [outcome.action, ...prev]);
 
-    void syncWarehouseInventoryToSupabase(nextInventory);
-    void upsertBranchesToSupabase(outcome.updatedBranches, nextInventory);
-    void upsertShipmentsToSupabase(updatedShipments);
-    void persistAgentActionToSupabase(outcome.action);
+    // Trigger short active-mitigation window so SELF-HEALING transitions back to green LIVE TELEMETRY once stabilized
+    setSelfHealingCooldownActive(true);
+    if (selfHealingBadgeTimerRef.current !== null) {
+      window.clearTimeout(selfHealingBadgeTimerRef.current);
+    }
+    selfHealingBadgeTimerRef.current = window.setTimeout(() => {
+      selfHealingBadgeTimerRef.current = null;
+      setSelfHealingCooldownActive(false);
+    }, 3500);
+
+    // Asynchronously upgrade alternate & backup dispatch polylines with real OSRM road geometry
+    const altPoints = outcome.updatedShipment.alternateRoute;
+    const backupRoute = outcome.updatedShipment.backupDispatchRoute;
+    if (altPoints && altPoints.length >= 2) {
+      const altStart = altPoints[0];
+      const altEnd = altPoints[altPoints.length - 1];
+      void (async () => {
+        const [osrmAlt, osrmBackup] = await Promise.all([
+          fetchOsrmDrivingRoute(altStart, altEnd),
+          backupRoute && backupRoute.waypoints.length >= 2
+            ? fetchOsrmDrivingRoute(
+                backupRoute.waypoints[0],
+                backupRoute.waypoints[backupRoute.waypoints.length - 1]
+              )
+            : Promise.resolve(null),
+        ]);
+
+        if (!osrmAlt && !osrmBackup) return;
+        setShipments((prev) =>
+          prev.map((s) => {
+            if (s.id !== shipmentId || !s.reroutedByAgent) return s;
+            const nextAlt = osrmAlt ?? s.alternateRoute;
+            const nextPos = nextAlt ? interpolateAlongRoute(nextAlt, s.routeProgress) : null;
+            return {
+              ...s,
+              alternateRoute: nextAlt,
+              lat: nextPos ? nextPos.lat : s.lat,
+              lng: nextPos ? nextPos.lng : s.lng,
+              headingDeg: nextPos ? nextPos.headingDeg : s.headingDeg,
+              backupDispatchRoute:
+                s.backupDispatchRoute && osrmBackup
+                  ? { ...s.backupDispatchRoute, waypoints: osrmBackup }
+                  : s.backupDispatchRoute,
+            };
+          })
+        );
+      })();
+    }
+
+    void (async () => {
+      await syncWarehouseInventoryToSupabase(nextInventory);
+      await upsertBranchesToSupabase(outcome.updatedBranches, nextInventory);
+      await upsertShipmentsToSupabase(updatedShipments, { branches: outcome.updatedBranches });
+      await persistAgentActionToSupabase(outcome.action);
+    })();
   }, []);
 
   // Main real-time Telemetry + Network + ML Risk loop (1.4s tick)
@@ -173,7 +295,7 @@ export default function App() {
 
     const intervalId = window.setInterval(() => {
       const now = new Date();
-      const timeLabel = now.toLocaleTimeString('en-US', {
+      const timeLabel = now.toLocaleTimeString('en-IN', {
         hour12: false,
         hour: '2-digit',
         minute: '2-digit',
@@ -185,13 +307,13 @@ export default function App() {
         const activeRoute =
           s.reroutedByAgent && s.alternateRoute ? s.alternateRoute : s.plannedRoute;
 
-        // Compute next speed & movement step
-        const speedJitter = (Math.random() - 0.5) * 3.4;
+        // Compute next speed (km/h) & movement step
+        const speedJitter = (Math.random() - 0.5) * 3.8;
         const nextSpeed = s.breakdownActive
           ? 0
-          : Math.max(46, Math.min(72, Math.round((s.targetSpeed + speedJitter) * 10) / 10));
+          : Math.max(48, Math.min(78, Math.round((s.targetSpeed + speedJitter) * 10) / 10));
 
-        const progressStep = s.breakdownActive ? 0 : 0.0085 * (nextSpeed / 60);
+        const progressStep = s.breakdownActive ? 0 : 0.0085 * (nextSpeed / 64);
         let nextProgress = s.routeProgress + progressStep;
         let clearedAlternate = false;
 
@@ -202,8 +324,10 @@ export default function App() {
 
         const routeForPos = clearedAlternate ? s.plannedRoute : activeRoute;
         const pos = interpolateAlongRoute(routeForPos, nextProgress);
-        const nextTemp =
-          Math.round((s.cargo_temp + (Math.random() - 0.5) * 0.4) * 10) / 10;
+        const nextTemp = Math.max(
+          19.0,
+          Math.min(31.0, Math.round((s.cargo_temp + (Math.random() - 0.5) * 0.3) * 10) / 10)
+        );
 
         // 1. Network Engine tick (handles dead-zone packet loss & burst reconciliation)
         const decrementedDeadZone = Math.max(0, s.deadZoneTicksRemaining - 1);
@@ -220,7 +344,7 @@ export default function App() {
         if (netResult.reconciledCount > 0 && s.bufferedPackets.length > 0) {
           for (const bp of s.bufferedPackets) {
             nextHistory.push({
-              time: new Date(bp.timestamp).toLocaleTimeString('en-US', {
+              time: new Date(bp.timestamp).toLocaleTimeString('en-IN', {
                 hour12: false,
                 hour: '2-digit',
                 minute: '2-digit',
@@ -337,7 +461,12 @@ export default function App() {
 
       setShipments(nextShipments);
       void persistTelemetryToSupabase(packetsToPersist);
-      void upsertShipmentsToSupabase(nextShipments, { isBackgroundTick: true });
+      if (initialBootstrapDoneRef.current) {
+        void upsertShipmentsToSupabase(nextShipments, {
+          isBackgroundTick: true,
+          branches: branchesRef.current,
+        });
+      }
     }, 1400);
 
     return () => window.clearInterval(intervalId);
@@ -372,7 +501,7 @@ export default function App() {
     }
   }, [shipments, autoHealEnabled, executeMitigation]);
 
-  // Clean up any pending auto-heal timers on unmount
+  // Clean up any pending auto-heal or badge cooldown timers on unmount
   useEffect(() => {
     const timers = autoHealTimerRef.current;
     return () => {
@@ -380,6 +509,10 @@ export default function App() {
         window.clearTimeout(t);
       }
       timers.clear();
+      if (selfHealingBadgeTimerRef.current !== null) {
+        window.clearTimeout(selfHealingBadgeTimerRef.current);
+        selfHealingBadgeTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -490,7 +623,7 @@ export default function App() {
       const nextHistory = [
         ...s.history.slice(-23),
         {
-          time: new Date().toLocaleTimeString('en-US', {
+          time: new Date().toLocaleTimeString('en-IN', {
             hour12: false,
             hour: '2-digit',
             minute: '2-digit',
@@ -563,22 +696,27 @@ export default function App() {
     setSelectedShipmentId(newShipment.id);
     setActiveTab('telemetry');
 
-    void upsertBranchesToSupabase(nextBranches, nextInventory);
-    void syncWarehouseInventoryToSupabase(nextInventory);
-    void upsertShipmentsToSupabase(nextShipments);
-    void persistTelemetryToSupabase({
-      shipmentId: newShipment.id,
-      packet_seq: newShipment.packet_seq,
-      network_status: newShipment.network_status,
-      lat: newShipment.lat,
-      lng: newShipment.lng,
-      speed: newShipment.speed,
-      cargo_temp: newShipment.cargo_temp,
-      timestamp: newShipment.lastUpdated,
-      risk_score: newShipment.delayRiskScore,
-      geofence_status: 'SAFE',
-    });
-  }, []);
+    // Hydrate newly dispatched shipment with real OSRM highway geometry
+    void hydrateFleetOsrmRoutes([newShipment]);
+
+    void (async () => {
+      await upsertBranchesToSupabase(nextBranches, nextInventory);
+      await syncWarehouseInventoryToSupabase(nextInventory);
+      await upsertShipmentsToSupabase(nextShipments, { branches: nextBranches });
+      await persistTelemetryToSupabase({
+        shipmentId: newShipment.id,
+        packet_seq: newShipment.packet_seq,
+        network_status: newShipment.network_status,
+        lat: newShipment.lat,
+        lng: newShipment.lng,
+        speed: newShipment.speed,
+        cargo_temp: newShipment.cargo_temp,
+        timestamp: newShipment.lastUpdated,
+        risk_score: newShipment.delayRiskScore,
+        geofence_status: 'SAFE',
+      });
+    })();
+  }, [hydrateFleetOsrmRoutes]);
 
   const handleResetSimulation = useCallback(() => {
     for (const t of autoHealTimerRef.current.values()) {
@@ -595,16 +733,25 @@ export default function App() {
     setShipments(freshShipments);
     setAgentActions([]);
     setSelectedShipmentId('trk100');
-    setSelectedBranchId('SCR');
+    setSelectedBranchId('BLR');
     setDemandSurgePct(0);
     setLeadTimeDaysOverride(null);
     setNextShipmentNumber(105);
     setIsStreaming(true);
+    if (selfHealingBadgeTimerRef.current !== null) {
+      window.clearTimeout(selfHealingBadgeTimerRef.current);
+      selfHealingBadgeTimerRef.current = null;
+    }
+    setSelfHealingCooldownActive(false);
 
-    void upsertBranchesToSupabase(freshBranches, freshInventory);
-    void upsertShipmentsToSupabase(freshShipments);
-    void syncWarehouseInventoryToSupabase(freshInventory);
-  }, []);
+    void hydrateFleetOsrmRoutes(freshShipments);
+
+    void (async () => {
+      await upsertBranchesToSupabase(freshBranches, freshInventory);
+      await upsertShipmentsToSupabase(freshShipments, { branches: freshBranches });
+      await syncWarehouseInventoryToSupabase(freshInventory);
+    })();
+  }, [hydrateFleetOsrmRoutes]);
 
   // Derived KPI metrics
   const selectedShipment = useMemo(
@@ -624,8 +771,15 @@ export default function App() {
   }, [shipments]);
 
   const selfHealingActive = useMemo(
-    () => shipments.some((s) => s.reroutedByAgent || s.delayRiskScore >= 70),
-    [shipments]
+    () =>
+      selfHealingCooldownActive ||
+      shipments.some(
+        (s) =>
+          s.breakdownActive ||
+          s.network_status === 'PACKET_LOSS' ||
+          s.delayRiskScore >= 40
+      ),
+    [shipments, selfHealingCooldownActive]
   );
 
   // Checkpoint 2: Live Data Science inventory predictions coupled with What-If sliders & CP1 shipments
@@ -665,7 +819,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen lg:h-screen flex flex-col bg-[#0F172A] text-slate-100 lg:overflow-hidden">
+    <div className="min-h-screen lg:h-screen flex flex-col bg-slate-50 dark:bg-[#0F172A] text-slate-900 dark:text-slate-100 lg:overflow-hidden">
       <TopKpiHeader
         shipments={shipments}
         packetIntegrity={packetIntegrity}
@@ -675,6 +829,8 @@ export default function App() {
         onToggleStreaming={() => setIsStreaming((v) => !v)}
         selfHealingActive={selfHealingActive}
         cloudSync={cloudSync}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onOpenCreateShipment={() => setIsCreateModalOpen(true)}
         onRetryCloudSync={() => {
           void (async () => {
@@ -688,12 +844,12 @@ export default function App() {
       <main className="flex-1 flex flex-col lg:flex-row min-h-0">
         {/* Center Stage (65% width on desktop) */}
         <section
-          aria-label="Live Supply Chain Map"
-          className="w-full lg:w-[65%] h-[55vh] lg:h-full border-b lg:border-b-0 lg:border-r border-slate-800 relative"
+          aria-label="Live India Supply Chain Map"
+          className="w-full lg:w-[65%] h-[55vh] lg:h-full border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 relative"
         >
           <Suspense
             fallback={
-              <div className="h-full w-full flex items-center justify-center bg-[#0B1220] text-xs font-mono text-slate-400">
+              <div className="h-full w-full flex items-center justify-center bg-slate-100 dark:bg-[#0B1220] text-xs font-mono text-slate-500 dark:text-slate-400">
                 Initializing Leaflet spatial viewport...
               </div>
             }
@@ -703,6 +859,7 @@ export default function App() {
               shipments={shipments}
               selectedShipmentId={selectedShipment.id}
               onSelectShipment={(id) => setSelectedShipmentId(id)}
+              theme={theme}
             />
           </Suspense>
         </section>
@@ -710,17 +867,17 @@ export default function App() {
         {/* Right Command Sidebar (35% width on desktop) */}
         <aside
           aria-label="Telemetry, Agent Trace, Chaos Controls, and Inventory Predictor"
-          className="w-full lg:w-[35%] flex flex-col min-h-0 bg-[#0D1422]"
+          className="w-full lg:w-[35%] flex flex-col min-h-0 bg-slate-50 dark:bg-[#0D1422]"
         >
           {/* 4-Tab Segmented Navigation */}
-          <div className="shrink-0 flex items-stretch border-b border-slate-800/90 bg-[#090E1A] overflow-x-auto sentry-scroll">
+          <div className="shrink-0 flex items-stretch border-b border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#090E1A] overflow-x-auto sentry-scroll">
             <button
               type="button"
               onClick={() => setActiveTab('telemetry')}
               className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'telemetry'
-                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-amber-500 dark:border-amber-400 text-slate-900 dark:text-slate-50 bg-slate-50 dark:bg-[#0D1422]'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               <Activity className="h-3.5 w-3.5 shrink-0" />
@@ -732,14 +889,14 @@ export default function App() {
               onClick={() => setActiveTab('agent')}
               className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'agent'
-                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-amber-500 dark:border-amber-400 text-slate-900 dark:text-slate-50 bg-slate-50 dark:bg-[#0D1422]'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               <Bot className="h-3.5 w-3.5 shrink-0" />
               <span>Agent Trace</span>
               {agentActions.length > 0 && (
-                <span className="font-mono text-[10px] text-amber-400 tabular-nums">
+                <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400 tabular-nums">
                   ({agentActions.length})
                 </span>
               )}
@@ -750,8 +907,8 @@ export default function App() {
               onClick={() => setActiveTab('chaos')}
               className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'chaos'
-                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-amber-500 dark:border-amber-400 text-slate-900 dark:text-slate-50 bg-slate-50 dark:bg-[#0D1422]'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               <Flame className="h-3.5 w-3.5 shrink-0" />
@@ -763,14 +920,14 @@ export default function App() {
               onClick={() => setActiveTab('inventory')}
               className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'inventory'
-                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-amber-500 dark:border-amber-400 text-slate-900 dark:text-slate-50 bg-slate-50 dark:bg-[#0D1422]'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               <PackageCheck className="h-3.5 w-3.5 shrink-0" />
               <span>Inventory Predictor</span>
               {criticalBranchesCount > 0 && (
-                <span className="font-mono text-[10px] text-red-400 tabular-nums">
+                <span className="font-mono text-[10px] text-red-600 dark:text-red-400 tabular-nums">
                   ({criticalBranchesCount})
                 </span>
               )}
@@ -784,6 +941,7 @@ export default function App() {
                 shipments={shipments}
                 selectedShipment={selectedShipment}
                 onSelectShipment={setSelectedShipmentId}
+                theme={theme}
               />
             )}
 
@@ -844,6 +1002,7 @@ export default function App() {
                   setActiveTab('telemetry');
                 }}
                 onOpenAgentTrace={() => setActiveTab('agent')}
+                theme={theme}
               />
             )}
           </div>

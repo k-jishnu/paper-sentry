@@ -29,56 +29,56 @@ interface BranchOperationalProfile {
 }
 
 const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
-  SCR: {
+  BLR: {
     dailyBurnRate: 3400,
     safetyStockReams: 12000,
     reorderPointReams: 19000,
-    unitHoldingCost: 0.42,
-    orderSetupCost: 320,
+    unitHoldingCost: 4.2,
+    orderSetupCost: 1450,
     leadTimeDays: 2,
     historicalBurnSamples: [
       3210, 3540, 3380, 3190, 3620, 3450, 3290, 3510, 3410, 3340, 3680, 3260, 3420, 3390,
     ],
   },
-  STM: {
+  MUM: {
     dailyBurnRate: 2850,
     safetyStockReams: 9500,
     reorderPointReams: 15500,
-    unitHoldingCost: 0.48,
-    orderSetupCost: 290,
+    unitHoldingCost: 4.8,
+    orderSetupCost: 1320,
     leadTimeDays: 2,
     historicalBurnSamples: [
       2710, 2980, 2820, 2690, 3050, 2890, 2760, 2940, 2830, 2790, 3010, 2740, 2880, 2810,
     ],
   },
-  UTC: {
+  DEL: {
     dailyBurnRate: 2600,
     safetyStockReams: 8500,
     reorderPointReams: 14000,
-    unitHoldingCost: 0.4,
-    orderSetupCost: 275,
+    unitHoldingCost: 4.0,
+    orderSetupCost: 1280,
     leadTimeDays: 3,
     historicalBurnSamples: [
       2440, 2730, 2590, 2480, 2780, 2640, 2510, 2690, 2580, 2530, 2740, 2490, 2620, 2580,
     ],
   },
-  NSH: {
+  HYD: {
     dailyBurnRate: 2950,
     safetyStockReams: 10000,
     reorderPointReams: 16500,
-    unitHoldingCost: 0.44,
-    orderSetupCost: 300,
+    unitHoldingCost: 4.4,
+    orderSetupCost: 1390,
     leadTimeDays: 2,
     historicalBurnSamples: [
       2810, 3090, 2940, 2790, 3160, 2980, 2860, 3040, 2920, 2880, 3110, 2840, 2970, 2910,
     ],
   },
-  AKR: {
+  CCU: {
     dailyBurnRate: 2450,
     safetyStockReams: 9000,
     reorderPointReams: 15000,
-    unitHoldingCost: 0.38,
-    orderSetupCost: 310,
+    unitHoldingCost: 3.8,
+    orderSetupCost: 1410,
     leadTimeDays: 3,
     historicalBurnSamples: [
       2310, 2580, 2440, 2320, 2630, 2490, 2370, 2530, 2430, 2390, 2590, 2350, 2470, 2430,
@@ -100,8 +100,8 @@ export function createInitialWarehouseInventory(branches: Branch[]): WarehouseIn
       dailyBurnRate: 2500,
       safetyStockReams: 9000,
       reorderPointReams: 14500,
-      unitHoldingCost: 0.42,
-      orderSetupCost: 300,
+      unitHoldingCost: 4.2,
+      orderSetupCost: 1350,
       leadTimeDays: 2,
       historicalBurnSamples: [2400, 2600, 2480, 2520, 2550, 2450, 2500],
     };
@@ -560,8 +560,8 @@ export function runAutoRestockDispatch(
     },
     corporate_memo: {
       subject: `RESTOCK · ${targetMetrics.branchId} Predictive Replenishment`,
-      to: `David Wallace · ${targetBranchObj?.manager ?? targetMetrics.city}`,
-      from: 'PAPER-SENTRY Predictor',
+      to: `Priya Deshmukh · ${targetBranchObj?.manager ?? targetMetrics.city}`,
+      from: 'PAPER-SENTRY India Predictor',
       body: `Dispatched ${restockQty.toLocaleString()} replacement reams to ${targetMetrics.city} (${donorTransferQty.toLocaleString()} from ${donor.branch_id}, ${millOrderQty.toLocaleString()} mill EOQ) to prevent projected stockout.`,
     },
     timestamp: nowIso,

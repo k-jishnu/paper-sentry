@@ -1,12 +1,11 @@
-import { haversineDistanceMiles } from './mlRiskEngine';
+import { haversineDistanceKm } from './mlRiskEngine';
 import { AgentAction, AgentTraceStep, Branch, LatLng, Shipment } from './types';
 
 /**
- * Autonomous Agentic AI Dispatcher Engine.
- * Evaluates branch inventory + Haversine proximity, constructs alternate highway
- * corridors, executes simulated tool calls (`reroute_shipment`, `dispatch_backup_truck`),
- * and emits structured [OBSERVE] -> [REASON] -> [TOOL_CALL] -> [RESULT] traces
- * along with a Dunder Mifflin Corporate Incident Memo.
+ * Autonomous Agentic AI Dispatcher Engine (India Supply Chain Network).
+ * Evaluates hub inventory + Haversine proximity (km), constructs alternate national
+ * highway corridors (including nearest-hub diversion on BREAKDOWN), executes simulated
+ * tool calls (`reroute_shipment`, `dispatch_backup_truck`), and emits structured traces.
  */
 
 export interface AgentMitigationOutcome {
@@ -16,18 +15,37 @@ export interface AgentMitigationOutcome {
 }
 
 /**
- * Builds a realistic diverted alternate route around a congested/broken segment
- * from current truck location to the destination branch.
+ * Builds a clean fallback alternate corridor between current truck location and target hub
+ * (automatically upgraded to OSRM highway geometry by App.tsx when network is reachable).
  */
-function buildAlternateCorridor(current: LatLng, destination: LatLng): LatLng[] {
+function buildAlternateCorridor(
+  current: LatLng,
+  destination: LatLng,
+  isBreakdownDirect: boolean
+): LatLng[] {
   const midLat = (current.lat + destination.lat) / 2;
   const midLng = (current.lng + destination.lng) / 2;
 
-  // Offset perpendicular to primary corridor to represent an interstate bypass (e.g. I-81 / I-87 detour)
+  if (isBreakdownDirect) {
+    return [
+      { lat: current.lat, lng: current.lng },
+      {
+        lat: current.lat * 0.65 + destination.lat * 0.35,
+        lng: current.lng * 0.65 + destination.lng * 0.35,
+      },
+      { lat: midLat, lng: midLng },
+      {
+        lat: current.lat * 0.3 + destination.lat * 0.7,
+        lng: current.lng * 0.3 + destination.lng * 0.7,
+      },
+      { lat: destination.lat, lng: destination.lng },
+    ];
+  }
+
   const dLat = destination.lat - current.lat;
   const dLng = destination.lng - current.lng;
-  const detourLat = midLat + (dLng >= 0 ? 0.28 : -0.28);
-  const detourLng = midLng + (dLat >= 0 ? -0.26 : 0.26);
+  const detourLat = midLat + (dLng >= 0 ? 0.55 : -0.55);
+  const detourLng = midLng + (dLat >= 0 ? -0.52 : 0.52);
 
   return [
     { lat: current.lat, lng: current.lng },
@@ -45,41 +63,44 @@ function buildAlternateCorridor(current: LatLng, destination: LatLng): LatLng[] 
 }
 
 /**
- * Selects the best Dunder Mifflin recovery branch based on inventory availability
- * and Haversine distance to the distressed shipment or its destination.
+ * Ranks all Indian regional hubs by exact Haversine distance (km) from the truck's live GPS fix.
+ */
+function rankAllHubsByDistance(
+  current: LatLng,
+  branches: Branch[]
+): Array<{ branch: Branch; distanceKm: number }> {
+  return branches
+    .map((b) => ({
+      branch: b,
+      distanceKm: Math.round(haversineDistanceKm(current, { lat: b.lat, lng: b.lng })),
+    }))
+    .sort((a, b) => a.distanceKm - b.distanceKm);
+}
+
+/**
+ * Selects the best Indian recovery hub based on inventory availability
+ * and Haversine distance (km) to the distressed shipment.
  */
 function selectBestRecoveryBranch(
   shipment: Shipment,
   branches: Branch[]
-): { branch: Branch; distanceMiles: number } {
+): { branch: Branch; distanceKm: number } {
   const candidates = branches
     .filter((b) => b.inventoryReams >= shipment.reamsCount && b.backupTrucksAvailable > 0)
     .map((b) => ({
       branch: b,
-      distanceMiles: Math.round(
-        haversineDistanceMiles({ lat: shipment.lat, lng: shipment.lng }, { lat: b.lat, lng: b.lng })
+      distanceKm: Math.round(
+        haversineDistanceKm({ lat: shipment.lat, lng: shipment.lng }, { lat: b.lat, lng: b.lng })
       ),
     }))
-    .sort((a, b) => a.distanceMiles - b.distanceMiles);
+    .sort((a, b) => a.distanceKm - b.distanceKm);
 
   if (candidates.length > 0) {
-    // Prefer a secondary branch if distance is comparable so we demonstrate cross-branch fulfillment
-    const nonOrigin = candidates.find((c) => c.branch.id !== shipment.originBranchId);
-    if (nonOrigin && nonOrigin.distanceMiles < 220) {
-      return nonOrigin;
-    }
     return candidates[0];
   }
 
-  return {
-    branch: branches[0],
-    distanceMiles: Math.round(
-      haversineDistanceMiles(
-        { lat: shipment.lat, lng: shipment.lng },
-        { lat: branches[0].lat, lng: branches[0].lng }
-      )
-    ),
-  };
+  const rankedAll = rankAllHubsByDistance({ lat: shipment.lat, lng: shipment.lng }, branches);
+  return rankedAll[0];
 }
 
 /**
@@ -91,46 +112,89 @@ export function runAutonomousAgentMitigation(
   triggerReason: string,
   engineSource: 'LOCAL_AUTONOMOUS' | 'GEMINI_API' = 'LOCAL_AUTONOMOUS'
 ): AgentMitigationOutcome {
-  const destBranch =
-    branches.find((b) => b.id === shipment.destinationBranchId) ?? branches[1];
-  const { branch: recoveryBranch, distanceMiles: recoveryDist } = selectBestRecoveryBranch(
+  const isBreakdown =
+    shipment.breakdownActive ||
+    shipment.anomaly === 'BREAKDOWN' ||
+    /breakdown/i.test(triggerReason);
+
+  const rankedHubs = rankAllHubsByDistance(
+    { lat: shipment.lat, lng: shipment.lng },
+    branches
+  );
+
+  // On BREAKDOWN, calculate Haversine distance to all 5 Indian hubs and divert to the nearest hub
+  const originalDestBranch =
+    branches.find((b) => b.id === shipment.destinationBranchId) ?? branches[1] ?? branches[0];
+
+  const nearestHubEntry = rankedHubs[0] ?? { branch: originalDestBranch, distanceKm: 0 };
+  const targetDestBranch = isBreakdown ? nearestHubEntry.branch : originalDestBranch;
+  const targetDestDistanceKm = isBreakdown
+    ? nearestHubEntry.distanceKm
+    : Math.round(
+        haversineDistanceKm(
+          { lat: shipment.lat, lng: shipment.lng },
+          { lat: targetDestBranch.lat, lng: targetDestBranch.lng }
+        )
+      );
+
+  const { branch: recoveryBranch, distanceKm: recoveryDistKm } = selectBestRecoveryBranch(
     shipment,
     branches
   );
 
   const alternateRoute = buildAlternateCorridor(
     { lat: shipment.lat, lng: shipment.lng },
-    { lat: destBranch.lat, lng: destBranch.lng }
+    { lat: targetDestBranch.lat, lng: targetDestBranch.lng },
+    isBreakdown
   );
+
+  const backupTarget: LatLng =
+    recoveryBranch.id === targetDestBranch.id
+      ? { lat: shipment.lat, lng: shipment.lng }
+      : { lat: targetDestBranch.lat, lng: targetDestBranch.lng };
 
   const backupWaypoints: LatLng[] = [
     { lat: recoveryBranch.lat, lng: recoveryBranch.lng },
     {
-      lat: (recoveryBranch.lat + destBranch.lat) / 2 + 0.12,
-      lng: (recoveryBranch.lng + destBranch.lng) / 2 - 0.12,
+      lat: (recoveryBranch.lat + backupTarget.lat) / 2 + 0.25,
+      lng: (recoveryBranch.lng + backupTarget.lng) / 2 - 0.25,
     },
-    { lat: destBranch.lat, lng: destBranch.lng },
+    backupTarget,
   ];
 
-  const savedEtaMinutes = Math.max(24, Math.round(shipment.riskBreakdown.etaDeltaMinutes * 0.68) || 34);
+  const savedEtaMinutes = Math.max(
+    35,
+    Math.round(shipment.riskBreakdown.etaDeltaMinutes * 0.68) || 45
+  );
   const timestamp = new Date().toISOString();
+
+  const nearestHubSummary = rankedHubs
+    .slice(0, 3)
+    .map((h) => `${h.branch.id} (${h.distanceKm} km)`)
+    .join(', ');
 
   const reasoning_trace: AgentTraceStep[] = [
     {
       phase: 'OBSERVE',
-      content: `${shipment.id} · ${shipment.anomaly} · ${shipment.speed.toFixed(0)} mph · Risk ${shipment.delayRiskScore}% · ${shipment.network_status}`,
+      content: `${shipment.id} · ${shipment.anomaly} · ${shipment.speed.toFixed(0)} km/h · Risk ${shipment.delayRiskScore}% · GPS (${shipment.lat.toFixed(2)}, ${shipment.lng.toFixed(2)})`,
     },
     {
       phase: 'REASON',
-      content: `Dest: ${destBranch.city} · Nearest stock: ${recoveryBranch.id} (${recoveryDist} mi, ${recoveryBranch.inventoryReams.toLocaleString()} reams)`,
+      content: isBreakdown
+        ? `Breakdown Haversine scan: ${nearestHubSummary} -> Nearest hub ${targetDestBranch.id} (${targetDestDistanceKm} km)`
+        : `Dest: ${targetDestBranch.city} (${targetDestDistanceKm} km) · Nearest stock: ${recoveryBranch.id} (${recoveryDistKm} km, ${recoveryBranch.inventoryReams.toLocaleString()} reams)`,
     },
     {
       phase: 'TOOL_CALL',
-      content: `reroute_shipment("${shipment.id}", "BYPASS_ALT") · dispatch_backup_truck("${recoveryBranch.id}"→"${destBranch.id}", ${shipment.reamsCount})`,
+      content: isBreakdown
+        ? `reroute_shipment("${shipment.id}", "${targetDestBranch.id}_NEAREST_HUB") · dispatch_backup_truck("${recoveryBranch.id}"→"${targetDestBranch.id}", ${shipment.reamsCount})`
+        : `reroute_shipment("${shipment.id}", "NH_BYPASS_ALT") · dispatch_backup_truck("${recoveryBranch.id}"→"${targetDestBranch.id}", ${shipment.reamsCount})`,
     },
     {
       phase: 'RESULT',
-      content: `Bypass active · Backup unit dispatched from ${recoveryBranch.city} · -${savedEtaMinutes}m ETA saved`,
+      content: isBreakdown
+        ? `Diverted to nearest hub ${targetDestBranch.city} (${targetDestBranch.id}) · Backup unit from ${recoveryBranch.city} · -${savedEtaMinutes}m ETA saved`
+        : `NH bypass active · Backup unit dispatched from ${recoveryBranch.city} · -${savedEtaMinutes}m ETA saved`,
     },
   ];
 
@@ -143,22 +207,24 @@ export function runAutonomousAgentMitigation(
     action_payload: {
       shipmentId: shipment.id,
       recoveryBranchId: recoveryBranch.id,
-      destinationBranchId: destBranch.id,
+      destinationBranchId: targetDestBranch.id,
+      nearestHubDistanceKm: targetDestDistanceKm,
       reamsAllocated: shipment.reamsCount,
       estimatedMinutesSaved: savedEtaMinutes,
       waypointsCount: alternateRoute.length,
     },
     corporate_memo: {
-      subject: `MEMO · ${shipment.id} Autonomous Mitigation`,
-      to: `David Wallace · ${destBranch.manager}`,
-      from: 'PAPER-SENTRY Dispatcher',
-      body: `Diverted ${shipment.truckUnit} (${shipment.driver}) to bypass corridor and dispatched ${shipment.reamsCount.toLocaleString()} reams from ${recoveryBranch.city} (-${savedEtaMinutes}m ETA saved).`,
+      subject: `MEMO · ${shipment.id} ${isBreakdown ? `Nearest-Hub Diversion (${targetDestBranch.id})` : 'Autonomous Mitigation'}`,
+      to: `Priya Deshmukh · ${targetDestBranch.manager}`,
+      from: 'PAPER-SENTRY India Dispatcher',
+      body: isBreakdown
+        ? `Diverted ${shipment.truckUnit} (${shipment.driver}) to nearest Indian hub ${targetDestBranch.city} (${targetDestBranch.id}, ${targetDestDistanceKm} km via Haversine) and dispatched ${shipment.reamsCount.toLocaleString()} backup reams from ${recoveryBranch.city}.`
+        : `Diverted ${shipment.truckUnit} (${shipment.driver}) onto alternate NH bypass and dispatched ${shipment.reamsCount.toLocaleString()} reams from ${recoveryBranch.city} (-${savedEtaMinutes}m ETA saved).`,
     },
     timestamp,
     engineSource,
   };
 
-  // Update branches (deduct allocated reserve & standby truck)
   const updatedBranches = branches.map((b) => {
     if (b.id === recoveryBranch.id) {
       return {
@@ -171,13 +237,16 @@ export function runAutonomousAgentMitigation(
     return b;
   });
 
-  // Update shipment with active alternate route & backup dispatch line, recovering from breakdown
+  const updatedDestinationName = `${targetDestBranch.city}, ${targetDestBranch.state}`;
+
   const updatedShipment: Shipment = {
     ...shipment,
+    destinationBranchId: targetDestBranch.id,
+    destinationName: updatedDestinationName,
     status: 'REROUTED',
     anomaly: 'NORMAL',
     breakdownActive: false,
-    speed: Math.max(54, shipment.targetSpeed - 4),
+    speed: Math.max(58, shipment.targetSpeed - 3),
     alternateRoute,
     routeProgress: 0.04,
     reroutedByAgent: true,
@@ -185,14 +254,14 @@ export function runAutonomousAgentMitigation(
     backupDispatchRoute: {
       fromBranchId: recoveryBranch.id,
       fromBranchName: recoveryBranch.name,
-      toLatLng: { lat: destBranch.lat, lng: destBranch.lng },
+      toLatLng: backupTarget,
       waypoints: backupWaypoints,
       reamsDispatched: shipment.reamsCount,
     },
     riskBreakdown: {
       ...shipment.riskBreakdown,
-      predictedEtaMinutes: Math.max(15, shipment.riskBreakdown.baselineEtaMinutes + 12),
-      etaDeltaMinutes: 12,
+      predictedEtaMinutes: Math.max(25, shipment.riskBreakdown.baselineEtaMinutes + 18),
+      etaDeltaMinutes: 18,
     },
     lastUpdated: timestamp,
   };

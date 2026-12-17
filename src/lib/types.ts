@@ -1,8 +1,9 @@
 /**
- * Core domain models for PAPER-SENTRY: Dunder Mifflin Supply Chain Command Center.
+ * Core domain models for PAPER-SENTRY: India Supply Chain Command Center.
  * Designed for 100% client-side execution with drop-in compatibility for Supabase & Gemini API.
  */
 
+export type ThemeMode = 'dark' | 'light';
 export type NetworkStatus = 'CONNECTED' | 'PACKET_LOSS' | 'BUFFERING' | 'RECONCILED';
 
 export type AnomalyType =
@@ -43,8 +44,8 @@ export interface TelemetryPacket {
   network_status: NetworkStatus;
   lat: number;
   lng: number;
-  speed: number; // mph
-  cargo_temp: number; // Fahrenheit
+  speed: number; // km/h
+  cargo_temp: number; // Celsius
   timestamp: string; // ISO-8601
   buffered?: boolean;
   risk_score?: number;
@@ -61,7 +62,7 @@ export interface TelemetryHistoryPoint {
 }
 
 export interface RiskBreakdown {
-  routeDeviationMiles: number;
+  routeDeviationKm: number;
   routeDeviationScore: number; // 0-40 contribution
   speedZScore: number;
   speedAnomalyScore: number; // 0-40 contribution

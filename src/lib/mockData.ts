@@ -1,67 +1,67 @@
-import { haversineDistanceMiles } from './mlRiskEngine';
+import { haversineDistanceKm } from './mlRiskEngine';
 import { Branch, LatLng, Shipment, TelemetryHistoryPoint } from './types';
 
 /**
- * 5 Dunder Mifflin Regional Branches with real-world coordinates
- * across PA, CT, NY, NH, and OH.
+ * 5 Major Indian Regional Paper Supply Hubs with real-world coordinates
+ * across KA, MH, DL, TS, and WB.
  */
 export const INITIAL_BRANCHES: Branch[] = [
   {
-    id: 'SCR',
-    name: 'Scranton Branch (HQ)',
-    city: 'Scranton',
-    state: 'PA',
-    manager: 'Michael Scott',
-    lat: 41.409,
-    lng: -75.6624,
+    id: 'BLR',
+    name: 'Bengaluru Hub (HQ)',
+    city: 'Bengaluru',
+    state: 'KA',
+    manager: 'Rajesh Kumar',
+    lat: 12.9716,
+    lng: 77.5946,
     inventoryReams: 48500,
     backupTrucksAvailable: 3,
     status: 'OPERATIONAL',
   },
   {
-    id: 'STM',
-    name: 'Stamford Branch',
-    city: 'Stamford',
-    state: 'CT',
-    manager: 'Josh Porter',
-    lat: 41.0534,
-    lng: -73.5387,
+    id: 'MUM',
+    name: 'Mumbai Depot',
+    city: 'Mumbai',
+    state: 'MH',
+    manager: 'Vikram Nair',
+    lat: 19.076,
+    lng: 72.8777,
     inventoryReams: 24200,
     backupTrucksAvailable: 2,
     status: 'OPERATIONAL',
   },
   {
-    id: 'UTC',
-    name: 'Utica Branch',
-    city: 'Utica',
-    state: 'NY',
-    manager: 'Karen Filippelli',
-    lat: 43.1009,
-    lng: -75.2327,
+    id: 'DEL',
+    name: 'Delhi NCR Hub',
+    city: 'New Delhi',
+    state: 'DL',
+    manager: 'Anita Sharma',
+    lat: 28.7041,
+    lng: 77.1025,
     inventoryReams: 19800,
     backupTrucksAvailable: 2,
     status: 'OPERATIONAL',
   },
   {
-    id: 'NSH',
-    name: 'Nashua Branch',
-    city: 'Nashua',
-    state: 'NH',
-    manager: 'Holly Flax',
-    lat: 42.7654,
-    lng: -71.4676,
+    id: 'HYD',
+    name: 'Hyderabad Hub',
+    city: 'Hyderabad',
+    state: 'TS',
+    manager: 'Suresh Reddy',
+    lat: 17.385,
+    lng: 78.4867,
     inventoryReams: 31400,
     backupTrucksAvailable: 2,
     status: 'OPERATIONAL',
   },
   {
-    id: 'AKR',
-    name: 'Akron Branch',
-    city: 'Akron',
-    state: 'OH',
-    manager: 'Craig Dean',
-    lat: 41.0814,
-    lng: -81.519,
+    id: 'CCU',
+    name: 'Kolkata Depot',
+    city: 'Kolkata',
+    state: 'WB',
+    manager: 'Arjun Mehta',
+    lat: 22.5726,
+    lng: 88.3639,
     inventoryReams: 27600,
     backupTrucksAvailable: 2,
     status: 'OPERATIONAL',
@@ -84,7 +84,7 @@ export function interpolateAlongRoute(
   t: number
 ): { lat: number; lng: number; headingDeg: number } {
   if (route.length === 0) {
-    return { lat: 41.409, lng: -75.6624, headingDeg: 0 };
+    return { lat: 12.9716, lng: 77.5946, headingDeg: 0 };
   }
   if (route.length === 1) {
     return { lat: route[0].lat, lng: route[0].lng, headingDeg: 0 };
@@ -97,7 +97,7 @@ export function interpolateAlongRoute(
   for (let i = 0; i < route.length - 1; i++) {
     const dLat = route[i + 1].lat - route[i].lat;
     const dLng = route[i + 1].lng - route[i].lng;
-    const len = Math.sqrt(dLat * dLat + dLng * dyOrFallback(dLng));
+    const len = Math.sqrt(dLat * dLat + dLng * dLng);
     segmentLengths.push(len);
     totalLength += len;
   }
@@ -128,19 +128,76 @@ export function interpolateAlongRoute(
   return { lat: last.lat, lng: last.lng, headingDeg: 0 };
 }
 
-function dyOrFallback(val: number): number {
-  return val * val;
+const osrmRouteCache = new Map<string, LatLng[]>();
+
+function downsampleRoute(coords: LatLng[], maxPoints = 220): LatLng[] {
+  if (coords.length <= maxPoints) return coords;
+  const sampled: LatLng[] = [coords[0]];
+  const step = (coords.length - 1) / (maxPoints - 1);
+  for (let i = 1; i < maxPoints - 1; i++) {
+    sampled.push(coords[Math.round(i * step)]);
+  }
+  sampled.push(coords[coords.length - 1]);
+  return sampled;
 }
 
-function seedHistory(baseSpeed: number, baseTemp: number, startSeq: number): TelemetryHistoryPoint[] {
+/**
+ * Fetches real highway driving geometry between two coordinates from the public OSRM API.
+ * Returns null gracefully if offline, timed out, or rate-limited so callers keep fallback waypoints.
+ */
+export async function fetchOsrmDrivingRoute(
+  from: LatLng,
+  to: LatLng,
+  timeoutMs = 6500
+): Promise<LatLng[] | null> {
+  const cacheKey = `${from.lat.toFixed(4)},${from.lng.toFixed(4)}->${to.lat.toFixed(4)},${to.lng.toFixed(4)}`;
+  const cached = osrmRouteCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) return null;
+
+    const payload = (await response.json()) as {
+      code?: string;
+      routes?: Array<{
+        geometry?: {
+          coordinates?: Array<[number, number]>;
+        };
+      }>;
+    };
+
+    const rawCoords = payload?.routes?.[0]?.geometry?.coordinates;
+    if (!Array.isArray(rawCoords) || rawCoords.length < 2) {
+      return null;
+    }
+
+    const mapped: LatLng[] = rawCoords.map(([lng, lat]) => ({ lat, lng }));
+    const result = downsampleRoute(mapped, 220);
+    osrmRouteCache.set(cacheKey, result);
+    return result;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function seedHistory(baseSpeed: number, baseTempC: number, startSeq: number): TelemetryHistoryPoint[] {
   const now = Date.now();
   const points: TelemetryHistoryPoint[] = [];
   for (let i = 11; i >= 0; i--) {
     const ts = new Date(now - i * 2000);
-    const jitter = Math.sin(i * 0.9) * 2.2;
+    const jitter = Math.sin(i * 0.9) * 2.4;
     const speed = Math.round((baseSpeed + jitter) * 10) / 10;
     points.push({
-      time: ts.toLocaleTimeString('en-US', {
+      time: ts.toLocaleTimeString('en-IN', {
         hour12: false,
         hour: '2-digit',
         minute: '2-digit',
@@ -149,7 +206,7 @@ function seedHistory(baseSpeed: number, baseTemp: number, startSeq: number): Tel
       seq: startSeq - i,
       speed,
       riskScore: Math.max(6, Math.min(22, Math.round(11 + Math.cos(i) * 4))),
-      cargoTemp: Math.round((baseTemp + Math.sin(i * 0.4) * 0.6) * 10) / 10,
+      cargoTemp: Math.round((baseTempC + Math.sin(i * 0.4) * 0.5) * 10) / 10,
       packetLoss: false,
     });
   }
@@ -168,8 +225,8 @@ interface RawRouteSpec {
   destinationName: string;
   plannedRoute: LatLng[];
   initialProgress: number;
-  baseSpeed: number;
-  baseTemp: number;
+  baseSpeed: number; // km/h
+  baseTemp: number; // Celsius
   startSeq: number;
   baselineEtaMinutes: number;
 }
@@ -177,133 +234,132 @@ interface RawRouteSpec {
 const RAW_SHIPMENTS: RawRouteSpec[] = [
   {
     id: 'trk100',
-    cargo: 'Sabre Printer Paper (Palette B)',
+    cargo: 'JK Copier A4 75gsm',
     reamsCount: 8500,
-    driver: 'Roy Anderson',
+    driver: 'Rajesh Kumar',
     truckUnit: 'TRK-100',
-    originBranchId: 'UTC',
-    destinationBranchId: 'NSH',
-    originName: 'Utica, NY',
-    destinationName: 'Nashua, NH',
-    // I-90 Mohawk Valley -> Albany -> Gardner -> Nashua
+    originBranchId: 'BLR',
+    destinationBranchId: 'MUM',
+    originName: 'Bengaluru, KA',
+    destinationName: 'Mumbai, MH',
+    // NH-48 Corridor: Bengaluru -> Tumakuru -> Hubballi -> Kolhapur -> Pune -> Mumbai
     plannedRoute: [
-      { lat: 43.1009, lng: -75.2327 },
-      { lat: 42.98, lng: -74.62 },
-      { lat: 42.81, lng: -73.94 },
-      { lat: 42.6526, lng: -73.7562 },
-      { lat: 42.56, lng: -72.6 },
-      { lat: 42.64, lng: -71.95 },
-      { lat: 42.7654, lng: -71.4676 },
+      { lat: 12.9716, lng: 77.5946 },
+      { lat: 13.3392, lng: 77.101 },
+      { lat: 14.4644, lng: 75.9218 },
+      { lat: 15.3647, lng: 75.124 },
+      { lat: 16.705, lng: 74.2433 },
+      { lat: 18.5204, lng: 73.8567 },
+      { lat: 19.076, lng: 72.8777 },
     ],
     initialProgress: 0.48,
     baseSpeed: 64,
-    baseTemp: 63.2,
+    baseTemp: 24.2,
     startSeq: 2210,
-    baselineEtaMinutes: 190,
+    baselineEtaMinutes: 910,
   },
   {
     id: 'trk101',
-    cargo: '10,000 Reams Premium Bond',
+    cargo: 'BILT Royal Bond A4 80gsm',
     reamsCount: 10000,
-    driver: 'Darryl Philbin',
+    driver: 'Vikram Nair',
     truckUnit: 'TRK-101',
-    originBranchId: 'SCR',
-    destinationBranchId: 'STM',
-    originName: 'Scranton, PA',
-    destinationName: 'Stamford, CT',
-    // I-84 Corridor across Pocono Mtns -> Hudson Valley -> CT
+    originBranchId: 'MUM',
+    destinationBranchId: 'DEL',
+    originName: 'Mumbai, MH',
+    destinationName: 'New Delhi, DL',
+    // NH-48 Western Expressway: Mumbai -> Surat -> Vadodara -> Udaipur -> Jaipur -> Gurugram -> Delhi NCR
     plannedRoute: [
-      { lat: 41.409, lng: -75.6624 },
-      { lat: 41.365, lng: -75.28 },
-      { lat: 41.32, lng: -74.805 },
-      { lat: 41.45, lng: -74.42 },
-      { lat: 41.503, lng: -74.01 },
-      { lat: 41.39, lng: -73.65 },
-      { lat: 41.0534, lng: -73.5387 },
+      { lat: 19.076, lng: 72.8777 },
+      { lat: 21.1702, lng: 72.8311 },
+      { lat: 22.3072, lng: 73.1812 },
+      { lat: 24.5854, lng: 73.7125 },
+      { lat: 26.9124, lng: 75.7873 },
+      { lat: 28.4595, lng: 77.0266 },
+      { lat: 28.7041, lng: 77.1025 },
     ],
     initialProgress: 0.36,
-    baseSpeed: 62,
-    baseTemp: 64.5,
+    baseSpeed: 66,
+    baseTemp: 23.5,
     startSeq: 1040,
-    baselineEtaMinutes: 145,
+    baselineEtaMinutes: 1290,
   },
   {
     id: 'trk102',
-    cargo: 'Dunder Mifflin Recycled Copy 20lb',
+    cargo: 'TNPL Recycled Copy 70gsm',
     reamsCount: 12000,
-    driver: 'Lonny Collins',
+    driver: 'Anita Sharma',
     truckUnit: 'TRK-102',
-    originBranchId: 'AKR',
-    destinationBranchId: 'SCR',
-    originName: 'Akron, OH',
-    destinationName: 'Scranton, PA',
-    // I-80 East across Northern PA
+    originBranchId: 'DEL',
+    destinationBranchId: 'CCU',
+    originName: 'New Delhi, DL',
+    destinationName: 'Kolkata, WB',
+    // NH-19 Grand Trunk Corridor: Delhi NCR -> Agra -> Kanpur -> Prayagraj -> Varanasi -> Dhanbad -> Kolkata
     plannedRoute: [
-      { lat: 41.0814, lng: -81.519 },
-      { lat: 41.18, lng: -80.42 },
-      { lat: 41.19, lng: -79.42 },
-      { lat: 41.12, lng: -78.44 },
-      { lat: 41.16, lng: -77.45 },
-      { lat: 41.24, lng: -76.55 },
-      { lat: 41.409, lng: -75.6624 },
+      { lat: 28.7041, lng: 77.1025 },
+      { lat: 27.1767, lng: 78.0081 },
+      { lat: 26.4499, lng: 80.3319 },
+      { lat: 25.4358, lng: 81.8463 },
+      { lat: 25.3176, lng: 82.9739 },
+      { lat: 23.7957, lng: 86.4304 },
+      { lat: 22.5726, lng: 88.3639 },
     ],
     initialProgress: 0.55,
-    baseSpeed: 66,
-    baseTemp: 65.0,
+    baseSpeed: 62,
+    baseTemp: 25.1,
     startSeq: 3380,
-    baselineEtaMinutes: 215,
+    baselineEtaMinutes: 1380,
   },
   {
     id: 'trk103',
-    cargo: 'Executive Cardstock & Stationery',
+    cargo: 'JK Cedar Executive 90gsm',
     reamsCount: 6200,
-    driver: 'Hidetoshi Hasagawa',
+    driver: 'Suresh Reddy',
     truckUnit: 'TRK-103',
-    originBranchId: 'STM',
-    destinationBranchId: 'NSH',
-    originName: 'Stamford, CT',
-    destinationName: 'Nashua, NH',
-    // I-95 / I-91 / I-495 New England Corridor
+    originBranchId: 'HYD',
+    destinationBranchId: 'CCU',
+    originName: 'Hyderabad, TS',
+    destinationName: 'Kolkata, WB',
+    // NH-65 -> NH-16 East Coast Corridor: Hyderabad -> Vijayawada -> Visakhapatnam -> Bhubaneswar -> Kolkata
     plannedRoute: [
-      { lat: 41.0534, lng: -73.5387 },
-      { lat: 41.308, lng: -72.927 },
-      { lat: 41.765, lng: -72.673 },
-      { lat: 42.101, lng: -72.589 },
-      { lat: 42.262, lng: -71.802 },
-      { lat: 42.54, lng: -71.56 },
-      { lat: 42.7654, lng: -71.4676 },
+      { lat: 17.385, lng: 78.4867 },
+      { lat: 16.5062, lng: 80.648 },
+      { lat: 17.6868, lng: 83.2185 },
+      { lat: 19.315, lng: 84.7941 },
+      { lat: 20.2961, lng: 85.8245 },
+      { lat: 21.4934, lng: 86.9135 },
+      { lat: 22.5726, lng: 88.3639 },
     ],
     initialProgress: 0.28,
-    baseSpeed: 59,
-    baseTemp: 62.8,
+    baseSpeed: 61,
+    baseTemp: 26.4,
     startSeq: 4115,
-    baselineEtaMinutes: 165,
+    baselineEtaMinutes: 1410,
   },
   {
     id: 'trk104',
-    cargo: 'High-Gloss Brochure Stock',
+    cargo: 'Trident Spectra Glossy Stock',
     reamsCount: 7400,
-    driver: 'Glenn Vance',
+    driver: 'Arjun Mehta',
     truckUnit: 'TRK-104',
-    originBranchId: 'SCR',
-    destinationBranchId: 'UTC',
-    originName: 'Scranton, PA',
-    destinationName: 'Utica, NY',
-    // I-81 North -> Binghamton -> Syracuse -> I-90 Utica
+    originBranchId: 'BLR',
+    destinationBranchId: 'HYD',
+    originName: 'Bengaluru, KA',
+    destinationName: 'Hyderabad, TS',
+    // NH-44 Deccan Corridor: Bengaluru -> Devanahalli -> Anantapur -> Kurnool -> Jadcherla -> Hyderabad
     plannedRoute: [
-      { lat: 41.409, lng: -75.6624 },
-      { lat: 41.78, lng: -75.74 },
-      { lat: 42.0987, lng: -75.918 },
-      { lat: 42.58, lng: -76.12 },
-      { lat: 43.048, lng: -76.147 },
-      { lat: 43.09, lng: -75.68 },
-      { lat: 43.1009, lng: -75.2327 },
+      { lat: 12.9716, lng: 77.5946 },
+      { lat: 13.2466, lng: 77.7112 },
+      { lat: 14.6819, lng: 77.6006 },
+      { lat: 15.8281, lng: 78.0373 },
+      { lat: 16.759, lng: 78.1411 },
+      { lat: 17.385, lng: 78.4867 },
     ],
     initialProgress: 0.42,
-    baseSpeed: 61,
-    baseTemp: 63.9,
+    baseSpeed: 68,
+    baseTemp: 24.8,
     startSeq: 5090,
-    baselineEtaMinutes: 120,
+    baselineEtaMinutes: 510,
   },
 ];
 
@@ -311,7 +367,10 @@ export function createInitialShipments(): Shipment[] {
   const nowIso = new Date().toISOString();
   return RAW_SHIPMENTS.map((spec) => {
     const pos = interpolateAlongRoute(spec.plannedRoute, spec.initialProgress);
-    const remainingEta = Math.max(15, Math.round(spec.baselineEtaMinutes * (1 - spec.initialProgress)));
+    const remainingEta = Math.max(
+      25,
+      Math.round(spec.baselineEtaMinutes * (1 - spec.initialProgress))
+    );
     return {
       id: spec.id,
       cargo: spec.cargo,
@@ -342,7 +401,7 @@ export function createInitialShipments(): Shipment[] {
       breakdownActive: false,
       delayRiskScore: 12,
       riskBreakdown: {
-        routeDeviationMiles: 0.2,
+        routeDeviationKm: 0.3,
         routeDeviationScore: 1,
         speedZScore: 0.12,
         speedAnomalyScore: 3,
@@ -368,7 +427,7 @@ export interface NewShipmentParams {
 }
 
 /**
- * Creates a live, telemetry-ready Shipment with a curved highway corridor between any two branches.
+ * Creates a live, telemetry-ready Shipment along an Indian national highway corridor between any two hubs.
  */
 export function buildNewShipment(params: NewShipmentParams): Shipment {
   const { originBranch, destinationBranch, cargo, reamsCount, driver, numericId } = params;
@@ -398,24 +457,24 @@ export function buildNewShipment(params: NewShipmentParams): Shipment {
 
   const initialProgress = 0.05;
   const pos = interpolateAlongRoute(plannedRoute, initialProgress);
-  const miles = Math.max(
-    45,
-    haversineDistanceMiles(
+  const km = Math.max(
+    90,
+    haversineDistanceKm(
       { lat: originBranch.lat, lng: originBranch.lng },
       { lat: destinationBranch.lat, lng: destinationBranch.lng }
     ) * 1.18
   );
-  const baseSpeed = 62;
-  const baseTemp = 64.0;
+  const baseSpeed = 64; // km/h
+  const baseTemp = 24.5; // °C
   const startSeq = 6000 + numericId;
-  const remainingEta = Math.max(20, Math.round((miles / baseSpeed) * 60 * (1 - initialProgress)));
+  const remainingEta = Math.max(45, Math.round((km / baseSpeed) * 60 * (1 - initialProgress)));
   const nowIso = new Date().toISOString();
 
   return {
     id,
-    cargo: cargo.trim() || '20lb Premium Copy Paper',
+    cargo: cargo.trim() || 'JK Copier A4 75gsm',
     reamsCount: Math.max(100, reamsCount),
-    driver: driver.trim() || 'Kevin Malone',
+    driver: driver.trim() || 'Rohan Kulkarni',
     truckUnit: `TRK-${numericId}`,
     originBranchId: originBranch.id,
     destinationBranchId: destinationBranch.id,
@@ -441,7 +500,7 @@ export function buildNewShipment(params: NewShipmentParams): Shipment {
     breakdownActive: false,
     delayRiskScore: 10,
     riskBreakdown: {
-      routeDeviationMiles: 0.1,
+      routeDeviationKm: 0.2,
       routeDeviationScore: 1,
       speedZScore: 0.08,
       speedAnomalyScore: 2,

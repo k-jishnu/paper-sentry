@@ -41,7 +41,7 @@ import {
   buildInventoryAnalyticsCsv,
   buildInventoryAnalyticsJson,
 } from '../lib/inventoryEngine';
-import { BranchPredictionMetrics, RestockRecommendation } from '../lib/types';
+import { BranchPredictionMetrics, RestockRecommendation, ThemeMode } from '../lib/types';
 
 export type AnalyticsViewMode = 'summary' | 'charts' | 'table' | 'export';
 
@@ -69,14 +69,23 @@ interface InventoryPredictorTabProps {
   onRefreshInventory: () => void;
   onInspectShipment: (shipmentId: string) => void;
   onOpenAgentTrace: () => void;
+  theme: ThemeMode;
 }
 
 const BRANCH_PIE_COLORS: Record<string, string> = {
-  SCR: '#F59E0B',
-  STM: '#10B981',
-  UTC: '#38BDF8',
-  NSH: '#A78BFA',
-  AKR: '#64748B',
+  BLR: '#F59E0B',
+  MUM: '#10B981',
+  DEL: '#38BDF8',
+  HYD: '#A78BFA',
+  CCU: '#64748B',
+};
+
+const BRANCH_EST_COST_PER_REAM_INR: Record<string, number> = {
+  BLR: 275,
+  MUM: 310,
+  DEL: 260,
+  HYD: 285,
+  CCU: 245,
 };
 
 export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
@@ -94,10 +103,23 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
   onRefreshInventory,
   onInspectShipment,
   onOpenAgentTrace,
+  theme,
 }) => {
   const [viewMode, setViewMode] = useState<AnalyticsViewMode>('charts');
   const [sortKey, setSortKey] = useState<SortKey>('stockoutRiskPct');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
+  const isLight = theme === 'light';
+  const gridStroke = isLight ? '#E2E8F0' : '#1E293B';
+  const tickColor = isLight ? '#475569' : '#64748B';
+  const tooltipStyle = {
+    backgroundColor: isLight ? '#FFFFFF' : '#090E1A',
+    borderColor: isLight ? '#E2E8F0' : '#1E293B',
+    borderRadius: '4px',
+    fontSize: '10px',
+    fontFamily: 'JetBrains Mono',
+    color: isLight ? '#0F172A' : '#F1F5F9',
+  };
 
   const selected =
     predictions.find((p) => p.branchId === selectedBranchId) ?? predictions[0];
@@ -181,6 +203,9 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
     return null;
   }
 
+  const unitCostInr = BRANCH_EST_COST_PER_REAM_INR[selected.branchId] ?? 275;
+  const estRestockCostLakhs = ((selected.recommendedRestockQty * unitCostInr) / 100000).toFixed(2);
+
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
       setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
@@ -207,7 +232,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
     triggerDownload(
       csv,
       'text/csv;charset=utf-8;',
-      `paper_sentry_inventory_${new Date().toISOString().slice(0, 10)}.csv`
+      `paper_sentry_india_inventory_${new Date().toISOString().slice(0, 10)}.csv`
     );
   };
 
@@ -215,7 +240,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
     triggerDownload(
       liveJsonPreview,
       'application/json;charset=utf-8;',
-      `paper_sentry_inventory_${new Date().toISOString().slice(0, 10)}.json`
+      `paper_sentry_india_inventory_${new Date().toISOString().slice(0, 10)}.json`
     );
   };
 
@@ -228,17 +253,16 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
 
   const urgencyClass =
     selected.restockUrgency === 'CRITICAL'
-      ? 'border-red-500/40 bg-red-500/10 text-red-300'
+      ? 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
       : selected.restockUrgency === 'ELEVATED'
-        ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
+        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300';
 
   const hasWhatIfOverride = demandSurgePct !== 0 || leadTimeDaysOverride !== null;
   const recentForBranch = restockLogs
     .filter((r) => r.branch_id === selected.branchId)
     .slice(0, 2);
 
-  // Executive Narrative Summary Paragraph (live-updated by sliders & fleet state)
   const scenarioClause =
     demandSurgePct === 0
       ? 'under baseline demand conditions'
@@ -249,23 +273,23 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
   const inboundClause =
     selected.impactedShipments.length > 0
       ? ` Inbound fleet coupling detects ${selected.impactedShipments.length} disrupted shipment${selected.impactedShipments.length > 1 ? 's' : ''} (${selected.impactedShipments.map((s) => `${s.id} · ${s.anomaly}`).join(', ')}), adding +${selected.inboundDelayImpactPct}% risk.`
-      : ' All inbound CP1 replenishment corridors are operating normally with zero delay penalty.';
+      : ' All inbound NH replenishment corridors are operating normally with zero delay penalty.';
 
   const actionClause =
     selected.restockUrgency === 'CRITICAL'
-      ? `Immediate Auto-Restock dispatch of +${selected.recommendedRestockQty.toLocaleString()} reams (EOQ ${selected.eoqReams.toLocaleString()} + ROP buffer) is strongly advised to avoid an imminent stockout.`
+      ? `Immediate Auto-Restock dispatch of +${selected.recommendedRestockQty.toLocaleString()} reams (est. ₹${estRestockCostLakhs}L) is strongly advised to avoid an imminent stockout.`
       : selected.restockUrgency === 'ELEVATED'
-        ? `Schedule a proactive replenishment order of +${selected.recommendedRestockQty.toLocaleString()} reams aligned to the ${selected.reorderPointReams.toLocaleString()}-ream reorder point.`
-        : `Stock posture remains healthy; maintain standard EOQ cadence of ${selected.eoqReams.toLocaleString()} reams when inventory approaches ${selected.reorderPointReams.toLocaleString()} reams.`;
+        ? `Schedule a proactive replenishment order of +${selected.recommendedRestockQty.toLocaleString()} reams (est. ₹${estRestockCostLakhs}L) aligned to the ${selected.reorderPointReams.toLocaleString()}-ream reorder point.`
+        : `Stock posture remains healthy; maintain standard EOQ cadence of ${selected.eoqReams.toLocaleString()} reams (₹${unitCostInr}/ream) when stock approaches ${selected.reorderPointReams.toLocaleString()} reams.`;
 
   const SortIcon: React.FC<{ column: SortKey }> = ({ column }) => {
     if (sortKey !== column) {
-      return <ArrowUpDown className="h-2.5 w-2.5 text-slate-600 shrink-0" />;
+      return <ArrowUpDown className="h-2.5 w-2.5 text-slate-400 dark:text-slate-600 shrink-0" />;
     }
     return sortDir === 'asc' ? (
-      <ArrowUp className="h-2.5 w-2.5 text-amber-400 shrink-0" />
+      <ArrowUp className="h-2.5 w-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
     ) : (
-      <ArrowDown className="h-2.5 w-2.5 text-amber-400 shrink-0" />
+      <ArrowDown className="h-2.5 w-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
     );
   };
 
@@ -274,8 +298,8 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
       {/* Header Row: Sync Status + Sync */}
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="text-xs font-medium text-slate-200">
-            Branch Inventory Predictor
+          <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+            Hub Inventory Predictor
           </div>
           <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
             <Database className="h-3 w-3 shrink-0 text-slate-400" />
@@ -290,18 +314,18 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
         <button
           type="button"
           onClick={onRefreshInventory}
-          className="inline-flex items-center gap-1.5 rounded border border-slate-800 bg-[#0B111E] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B111E] px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
         >
-          <RefreshCw className="h-3 w-3 text-emerald-400" />
+          <RefreshCw className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
           <span>Sync</span>
         </button>
       </div>
 
-      {/* 5-Branch Selector */}
+      {/* 5-Hub Selector (BLR, MUM, DEL, HYD, CCU) */}
       <div
         role="tablist"
-        aria-label="Select Dunder Mifflin branch"
-        className="flex flex-wrap gap-1 rounded border border-slate-800/90 bg-[#090E1A] p-1"
+        aria-label="Select Indian Regional Hub"
+        className="flex flex-wrap gap-1 rounded border border-slate-200 dark:border-slate-800/90 bg-slate-100 dark:bg-[#090E1A] p-1"
       >
         {predictions.map((p) => {
           const active = p.branchId === selected.branchId;
@@ -314,13 +338,17 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
               onClick={() => onSelectBranch(p.branchId)}
               className={`flex-1 min-w-[62px] rounded py-1.5 px-2 text-[11px] font-mono font-medium transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 ${
                 active
-                  ? 'bg-slate-800 text-slate-50 border border-slate-700'
-                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 border border-slate-300 dark:border-slate-700 shadow-2xs dark:shadow-none'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 border border-transparent'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                  isCrit ? 'bg-red-400' : isWarn ? 'bg-amber-400' : 'bg-emerald-400'
+                  isCrit
+                    ? 'bg-red-500 dark:bg-red-400'
+                    : isWarn
+                      ? 'bg-amber-500 dark:bg-amber-400'
+                      : 'bg-emerald-500 dark:bg-emerald-400'
                 }`}
               />
               <span>{p.branchId}</span>
@@ -330,10 +358,10 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
       </div>
 
       {/* Interactive What-If Scenario Modeling Sliders (Live Across All 4 Views) */}
-      <div className="rounded border border-slate-800/90 bg-[#0B111E] p-3 space-y-2.5">
+      <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200">
-            <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" />
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+            <SlidersHorizontal className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
             <span>What-If Scenario Modeling</span>
           </span>
 
@@ -344,7 +372,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                 onChangeDemandSurge(0);
                 onChangeLeadTimeDays(null);
               }}
-              className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-400 hover:underline whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap"
             >
               <RotateCcw className="h-3 w-3" />
               <span>Reset</span>
@@ -355,14 +383,14 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block space-y-1">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-400">Daily Demand Surge</span>
+              <span className="text-slate-500 dark:text-slate-400">Daily Demand Surge</span>
               <span
                 className={`font-mono font-semibold tabular-nums ${
                   demandSurgePct > 0
-                    ? 'text-amber-400'
+                    ? 'text-amber-600 dark:text-amber-400'
                     : demandSurgePct < 0
-                      ? 'text-emerald-400'
-                      : 'text-slate-200'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-800 dark:text-slate-200'
                 }`}
               >
                 {demandSurgePct > 0 ? `+${demandSurgePct}%` : `${demandSurgePct}%`}
@@ -376,14 +404,14 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
               value={demandSurgePct}
               onChange={(e) => onChangeDemandSurge(Number(e.target.value))}
               aria-label="Daily Demand Surge Percentage"
-              className="w-full h-1.5 rounded bg-slate-800 accent-amber-400 cursor-pointer"
+              className="w-full h-1.5 rounded bg-slate-200 dark:bg-slate-800 accent-amber-500 dark:accent-amber-400 cursor-pointer"
             />
           </label>
 
           <label className="block space-y-1">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-400">Supplier Lead Time</span>
-              <span className="font-mono font-semibold text-slate-200 tabular-nums">
+              <span className="text-slate-500 dark:text-slate-400">Supplier Lead Time</span>
+              <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
                 {selected.leadTimeDays}d
               </span>
             </div>
@@ -395,47 +423,47 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
               value={selected.leadTimeDays}
               onChange={(e) => onChangeLeadTimeDays(Number(e.target.value))}
               aria-label="Supplier Lead Time in Days"
-              className="w-full h-1.5 rounded bg-slate-800 accent-amber-400 cursor-pointer"
+              className="w-full h-1.5 rounded bg-slate-200 dark:bg-slate-800 accent-amber-500 dark:accent-amber-400 cursor-pointer"
             />
           </label>
         </div>
       </div>
 
       {/* Statistical Analytics Strip */}
-      <div className="rounded border border-slate-800/90 bg-[#0B111E] divide-y divide-slate-800/80">
-        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#090E1A]">
-          <span className="text-[11px] font-medium text-slate-300">
-            Statistical Telemetry ({selected.branchId})
+      <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] divide-y divide-slate-200 dark:divide-slate-800/80">
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 dark:bg-[#090E1A]">
+          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+            Statistical Telemetry ({selected.branchId} · ₹{unitCostInr}/rm)
           </span>
-          <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+          <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
             MAPE {selected.mapePct.toFixed(1)}% · RMSE {selected.rmseReams} rms
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-800/80">
+        <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-200 dark:divide-slate-800/80">
           <div className="p-2">
-            <div className="text-[10px] text-slate-400">Mean Burn</div>
-            <div className="mt-0.5 font-mono text-xs font-semibold text-slate-100 tabular-nums">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Mean Burn</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
               {selected.meanDailyBurn.toLocaleString()}/d
             </div>
           </div>
 
           <div className="p-2">
-            <div className="text-[10px] text-slate-400">Std Dev (σ)</div>
-            <div className="mt-0.5 font-mono text-xs font-semibold text-slate-100 tabular-nums">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Std Dev (σ)</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
               ±{selected.stdDevSigma.toLocaleString()}
             </div>
           </div>
 
           <div className="p-2">
-            <div className="text-[10px] text-slate-400">Z-Score</div>
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Z-Score</div>
             <div
               className={`mt-0.5 font-mono text-xs font-semibold tabular-nums truncate ${
                 selected.zScoreAnomalyFlag === 'SURGE_ANOMALY'
-                  ? 'text-red-400'
+                  ? 'text-red-600 dark:text-red-400'
                   : selected.zScoreAnomalyFlag === 'DROP_ANOMALY'
-                    ? 'text-sky-400'
-                    : 'text-emerald-400'
+                    ? 'text-sky-600 dark:text-sky-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
               }`}
             >
               {selected.burnZScore >= 0 ? '+' : ''}
@@ -451,8 +479,8 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
           </div>
 
           <div className="p-2" title="Safety Stock = Z(1.65) * sigma * sqrt(Lead Time)">
-            <div className="text-[10px] text-slate-400">Safety (Z·σ·√LT)</div>
-            <div className="mt-0.5 font-mono text-xs font-semibold text-amber-400 tabular-nums">
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Safety (Z·σ·√LT)</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
               {selected.safetyStockReams.toLocaleString()}
             </div>
           </div>
@@ -463,7 +491,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
       <div
         role="tablist"
         aria-label="Analytics View Format"
-        className="grid grid-cols-4 gap-1 rounded border border-slate-800/90 bg-[#090E1A] p-1"
+        className="grid grid-cols-4 gap-1 rounded border border-slate-200 dark:border-slate-800/90 bg-slate-100 dark:bg-[#090E1A] p-1"
       >
         {(
           [
@@ -483,8 +511,8 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
               onClick={() => setViewMode(id)}
               className={`flex items-center justify-center gap-1.5 rounded py-1.5 px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
                 active
-                  ? 'bg-[#0F172A] text-amber-400 border border-amber-500/40'
-                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  ? 'bg-white dark:bg-[#0F172A] text-amber-600 dark:text-amber-400 border border-amber-500/50 dark:border-amber-500/40 shadow-2xs dark:shadow-none'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 border border-transparent'
               }`}
             >
               <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -497,15 +525,15 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
       {/* VIEW 1: SUMMARY (EXECUTIVE PARAGRAPH VIEW + KPI DETAILS) */}
       {viewMode === 'summary' && (
         <div className="space-y-3">
-          <div className="rounded border border-slate-800/90 bg-[#0B111E] divide-y divide-slate-800/80">
-            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-[#090E1A]">
+          <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] divide-y divide-slate-200 dark:divide-slate-800/80">
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50 dark:bg-[#090E1A]">
               <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-100 truncate">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
                   Executive Analytics Brief · {selected.branchName}
                 </div>
-                <div className="text-[11px] text-slate-400 truncate">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   {selected.city}, {selected.state} · Model backtest{' '}
-                  <span className="font-mono text-emerald-400 tabular-nums">
+                  <span className="font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
                     {(100 - selected.mapePct).toFixed(1)}%
                   </span>
                 </div>
@@ -525,41 +553,43 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
 
             {/* Executive Narrative Paragraph */}
             <div className="p-3.5">
-              <p className="text-xs leading-relaxed text-slate-200">
-                <span className="font-semibold text-amber-400">{selected.branchName}</span>{' '}
+              <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                <span className="font-semibold text-amber-600 dark:text-amber-400">
+                  {selected.branchName}
+                </span>{' '}
                 ({selected.branchId}) currently holds{' '}
-                <span className="font-mono font-semibold text-slate-50">
+                <span className="font-mono font-semibold text-slate-900 dark:text-slate-50">
                   {selected.currentReams.toLocaleString()} reams
                 </span>{' '}
                 {scenarioClause} with a projected burn rate of{' '}
-                <span className="font-mono font-semibold text-slate-50">
+                <span className="font-mono font-semibold text-slate-900 dark:text-slate-50">
                   {selected.dailyBurnRate.toLocaleString()} reams/day
                 </span>{' '}
-                and a <span className="font-mono text-slate-100">{leadTimeClause}</span>. Effective
+                and a <span className="font-mono text-slate-900 dark:text-slate-100">{leadTimeClause}</span>. Effective
                 Days-of-Supply stands at{' '}
                 <span
                   className={`font-mono font-semibold ${
                     selected.effectiveDosDays < selected.leadTimeDays
-                      ? 'text-red-400'
+                      ? 'text-red-600 dark:text-red-400'
                       : selected.effectiveDosDays < selected.leadTimeDays + 4
-                        ? 'text-amber-400'
-                        : 'text-emerald-400'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
                   }`}
                 >
                   {selected.effectiveDosDays.toFixed(1)} days
                 </span>{' '}
                 against a{' '}
-                <span className="font-mono text-slate-100">
+                <span className="font-mono text-slate-900 dark:text-slate-100">
                   {selected.safetyStockReams.toLocaleString()}-ream
                 </span>{' '}
                 safety floor, placing predicted Stockout Risk at{' '}
                 <span
                   className={`font-mono font-semibold ${
                     selected.stockoutRiskPct >= 70
-                      ? 'text-red-400'
+                      ? 'text-red-600 dark:text-red-400'
                       : selected.stockoutRiskPct >= 35
-                        ? 'text-amber-400'
-                        : 'text-emerald-400'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
                   }`}
                 >
                   {selected.stockoutRiskPct}%
@@ -569,29 +599,29 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
             </div>
 
             {/* Key Quantitative Readout */}
-            <div className="grid grid-cols-2 divide-x divide-y divide-slate-800/80">
+            <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 dark:divide-slate-800/80">
               <div className="p-3">
-                <div className="text-[11px] text-slate-400">Live Stock / Burn</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Stock / Burn</div>
                 <div className="mt-1 flex items-baseline justify-between gap-1 font-mono tabular-nums">
-                  <span className="text-sm font-semibold text-slate-50">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-50">
                     {selected.currentReams.toLocaleString()}
                   </span>
-                  <span className="text-[11px] text-slate-400">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
                     -{selected.dailyBurnRate.toLocaleString()}/d
                   </span>
                 </div>
               </div>
 
               <div className="p-3">
-                <div className="text-[11px] text-slate-400">Days-of-Supply (DoS)</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Days-of-Supply (DoS)</div>
                 <div className="mt-1 flex items-baseline justify-between gap-1 font-mono tabular-nums">
                   <span
                     className={`text-sm font-semibold ${
                       selected.effectiveDosDays < selected.leadTimeDays
-                        ? 'text-red-400'
+                        ? 'text-red-600 dark:text-red-400'
                         : selected.effectiveDosDays < selected.leadTimeDays + 4
-                          ? 'text-amber-400'
-                          : 'text-emerald-400'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
                     }`}
                   >
                     {selected.effectiveDosDays.toFixed(1)}d
@@ -603,22 +633,22 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
               </div>
 
               <div className="p-3">
-                <div className="text-[11px] text-slate-400">EOQ / Reorder Point</div>
-                <div className="mt-1 font-mono text-xs font-semibold text-slate-100 tabular-nums">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">EOQ / Reorder Point</div>
+                <div className="mt-1 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                   {selected.eoqReams.toLocaleString()} reams
                 </div>
-                <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                   ROP {selected.reorderPointReams.toLocaleString()}
                 </div>
               </div>
 
               <div className="p-3">
-                <div className="text-[11px] text-slate-400">Recommended Restock</div>
-                <div className="mt-1 font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Recommended Restock</div>
+                <div className="mt-1 font-mono text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
                   +{selected.recommendedRestockQty.toLocaleString()} reams
                 </div>
                 <div className="text-[11px] text-slate-500 truncate">
-                  EOQ + ROP + delay buffer
+                  Est. ₹{estRestockCostLakhs}L · EOQ + buffer
                 </div>
               </div>
             </div>
@@ -626,22 +656,22 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
             {/* Stockout Risk Bar + CP1 Shipments */}
             <div className="p-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-200">
+                <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
                   Predicted Stockout Risk
                 </span>
                 <div className="flex items-center gap-2 font-mono tabular-nums">
                   {selected.inboundDelayImpactPct > 0 && (
-                    <span className="text-[11px] text-amber-400">
+                    <span className="text-[11px] text-amber-600 dark:text-amber-400">
                       +{selected.inboundDelayImpactPct}% inbound impact
                     </span>
                   )}
-                  <span className="text-sm font-semibold text-slate-50">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-50">
                     {selected.stockoutRiskPct}%
                   </span>
                 </div>
               </div>
 
-              <div className="h-1.5 w-full overflow-hidden rounded-xs bg-slate-800">
+              <div className="h-1.5 w-full overflow-hidden rounded-xs bg-slate-200 dark:bg-slate-800">
                 <div
                   className={`h-full transition-all duration-300 ${riskBarColor}`}
                   style={{ width: `${selected.stockoutRiskPct}%` }}
@@ -658,14 +688,14 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                       <button
                         type="button"
                         onClick={() => onInspectShipment(imp.id)}
-                        className="inline-flex items-center gap-1.5 text-amber-300 hover:underline whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-300 hover:underline whitespace-nowrap"
                       >
                         <Truck className="h-3 w-3 shrink-0" />
                         <span>
                           {imp.id} · {imp.anomaly}
                         </span>
                       </button>
-                      <span className="text-slate-400 tabular-nums">
+                      <span className="text-slate-500 dark:text-slate-400 tabular-nums">
                         {imp.reamsCount.toLocaleString()} rms (+{imp.riskSpikePct}%)
                       </span>
                     </div>
@@ -673,7 +703,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                 </div>
               ) : (
                 <div className="text-[11px] text-slate-500">
-                  Inbound CP1 fleet to {selected.branchId} operating nominally.
+                  Inbound NH fleet to {selected.branchId} operating nominally.
                 </div>
               )}
             </div>
@@ -685,18 +715,18 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
       {viewMode === 'charts' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {/* Chart 1: 7-Day Demand Forecast (Area Chart) */}
-          <div className="sm:col-span-2 rounded border border-slate-800/90 bg-[#0B111E] p-3">
+          <div className="sm:col-span-2 rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3">
             <div className="flex items-center justify-between gap-2 mb-2">
-              <span className="text-[11px] font-medium text-slate-200">
+              <span className="text-[11px] font-medium text-slate-800 dark:text-slate-200">
                 1. 7-Day Demand Forecast ({selected.branchId})
               </span>
-              <div className="flex items-center gap-2.5 text-[10px] font-mono text-slate-400">
+              <div className="flex items-center gap-2.5 text-[10px] font-mono text-slate-500 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1">
-                  <span className="h-0.5 w-2.5 bg-amber-400" />
+                  <span className="h-0.5 w-2.5 bg-amber-500 dark:bg-amber-400" />
                   Projected
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <span className="h-0.5 w-2.5 bg-emerald-400" />
+                  <span className="h-0.5 w-2.5 bg-emerald-500 dark:bg-emerald-400" />
                   Baseline
                 </span>
               </div>
@@ -718,28 +748,22 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                       <stop offset="95%" stopColor="#10B981" stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid stroke="#1E293B" strokeDasharray="2 4" vertical={false} />
+                  <CartesianGrid stroke={gridStroke} strokeDasharray="2 4" vertical={false} />
                   <XAxis
                     dataKey="day"
-                    tick={{ fill: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' }}
-                    axisLine={{ stroke: '#1E293B' }}
+                    tick={{ fill: tickColor, fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                    axisLine={{ stroke: gridStroke }}
                     tickLine={false}
                   />
                   <YAxis
                     tickFormatter={(v: number) => `${Math.round(v / 1000)}k`}
-                    tick={{ fill: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                    tick={{ fill: tickColor, fontSize: 10, fontFamily: 'JetBrains Mono' }}
                     axisLine={false}
                     tickLine={false}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#090E1A',
-                      borderColor: '#1E293B',
-                      borderRadius: '4px',
-                      fontSize: '11px',
-                      fontFamily: 'JetBrains Mono',
-                    }}
-                    labelStyle={{ color: '#94A3B8' }}
+                    contentStyle={tooltipStyle}
+                    labelStyle={{ color: isLight ? '#64748B' : '#94A3B8' }}
                     formatter={(value, name) => [
                       `${Number(value ?? 0).toLocaleString()} reams`,
                       String(name ?? ''),
@@ -773,11 +797,11 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
             </div>
           </div>
 
-          {/* Chart 2: 5-Branch Stock Comparison (Bar Chart) */}
-          <div className="rounded border border-slate-800/90 bg-[#0B111E] p-3">
+          {/* Chart 2: 5-Hub Stock Comparison (Bar Chart) */}
+          <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3">
             <div className="flex items-center justify-between gap-1 mb-2">
-              <span className="text-[11px] font-medium text-slate-200 truncate">
-                2. 5-Branch Stock vs ROP
+              <span className="text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                2. 5-Hub Stock vs ROP
               </span>
               <span className="font-mono text-[10px] text-slate-500">rms</span>
             </div>
@@ -788,27 +812,21 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                   data={stockComparisonData}
                   margin={{ top: 4, right: 4, left: -20, bottom: 0 }}
                 >
-                  <CartesianGrid stroke="#1E293B" strokeDasharray="2 4" vertical={false} />
+                  <CartesianGrid stroke={gridStroke} strokeDasharray="2 4" vertical={false} />
                   <XAxis
                     dataKey="branch"
-                    tick={{ fill: '#64748B', fontSize: 9, fontFamily: 'JetBrains Mono' }}
-                    axisLine={{ stroke: '#1E293B' }}
+                    tick={{ fill: tickColor, fontSize: 9, fontFamily: 'JetBrains Mono' }}
+                    axisLine={{ stroke: gridStroke }}
                     tickLine={false}
                   />
                   <YAxis
                     tickFormatter={(v: number) => `${Math.round(v / 1000)}k`}
-                    tick={{ fill: '#64748B', fontSize: 9, fontFamily: 'JetBrains Mono' }}
+                    tick={{ fill: tickColor, fontSize: 9, fontFamily: 'JetBrains Mono' }}
                     axisLine={false}
                     tickLine={false}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#090E1A',
-                      borderColor: '#1E293B',
-                      borderRadius: '4px',
-                      fontSize: '10px',
-                      fontFamily: 'JetBrains Mono',
-                    }}
+                    contentStyle={tooltipStyle}
                     formatter={(value, name) => [
                       `${Number(value ?? 0).toLocaleString()} rms`,
                       String(name ?? ''),
@@ -825,7 +843,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                   <Bar
                     dataKey="rop"
                     name="ROP"
-                    fill="#334155"
+                    fill={isLight ? '#CBD5E1' : '#334155'}
                     radius={[2, 2, 0, 0]}
                     isAnimationActive={false}
                   />
@@ -835,18 +853,18 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
           </div>
 
           {/* Chart 3: Stockout Risk % Horizontal Bar Gauge */}
-          <div className="rounded border border-slate-800/90 bg-[#0B111E] p-3">
+          <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3">
             <div className="flex items-center justify-between gap-1 mb-2">
-              <span className="text-[11px] font-medium text-slate-200 truncate">
+              <span className="text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
                 3. Stockout Risk % Gauge
               </span>
               <span
                 className={`font-mono text-[10px] font-semibold tabular-nums ${
                   selected.stockoutRiskPct >= 70
-                    ? 'text-red-400'
+                    ? 'text-red-600 dark:text-red-400'
                     : selected.stockoutRiskPct >= 35
-                      ? 'text-amber-400'
-                      : 'text-emerald-400'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
                 }`}
               >
                 {selected.branchId} {selected.stockoutRiskPct}%
@@ -860,29 +878,27 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                   layout="vertical"
                   margin={{ top: 2, right: 10, left: -18, bottom: 0 }}
                 >
-                  <CartesianGrid stroke="#1E293B" strokeDasharray="2 4" horizontal={false} />
+                  <CartesianGrid stroke={gridStroke} strokeDasharray="2 4" horizontal={false} />
                   <XAxis
                     type="number"
                     domain={[0, 100]}
-                    tick={{ fill: '#64748B', fontSize: 9, fontFamily: 'JetBrains Mono' }}
-                    axisLine={{ stroke: '#1E293B' }}
+                    tick={{ fill: tickColor, fontSize: 9, fontFamily: 'JetBrains Mono' }}
+                    axisLine={{ stroke: gridStroke }}
                     tickLine={false}
                   />
                   <YAxis
                     type="category"
                     dataKey="branch"
-                    tick={{ fill: '#CBD5E1', fontSize: 9, fontFamily: 'JetBrains Mono' }}
+                    tick={{
+                      fill: isLight ? '#0F172A' : '#CBD5E1',
+                      fontSize: 9,
+                      fontFamily: 'JetBrains Mono',
+                    }}
                     axisLine={false}
                     tickLine={false}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#090E1A',
-                      borderColor: '#1E293B',
-                      borderRadius: '4px',
-                      fontSize: '10px',
-                      fontFamily: 'JetBrains Mono',
-                    }}
+                    contentStyle={tooltipStyle}
                     formatter={(value) => [`${Number(value ?? 0)}%`, 'Stockout Risk']}
                   />
                   <Bar
@@ -911,9 +927,9 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
           </div>
 
           {/* Chart 4: Daily Burn vs. Safety Floor (Line Chart) */}
-          <div className="rounded border border-slate-800/90 bg-[#0B111E] p-3">
+          <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3">
             <div className="flex items-center justify-between gap-1 mb-2">
-              <span className="text-[11px] font-medium text-slate-200 truncate">
+              <span className="text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
                 4. Burn vs. Safety Floor
               </span>
               <span className="font-mono text-[10px] text-slate-500">rms/d</span>
@@ -925,27 +941,21 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                   data={burnVsFloorData}
                   margin={{ top: 4, right: 6, left: -20, bottom: 0 }}
                 >
-                  <CartesianGrid stroke="#1E293B" strokeDasharray="2 4" vertical={false} />
+                  <CartesianGrid stroke={gridStroke} strokeDasharray="2 4" vertical={false} />
                   <XAxis
                     dataKey="day"
-                    tick={{ fill: '#64748B', fontSize: 9, fontFamily: 'JetBrains Mono' }}
-                    axisLine={{ stroke: '#1E293B' }}
+                    tick={{ fill: tickColor, fontSize: 9, fontFamily: 'JetBrains Mono' }}
+                    axisLine={{ stroke: gridStroke }}
                     tickLine={false}
                   />
                   <YAxis
                     tickFormatter={(v: number) => `${(v / 1000).toFixed(1)}k`}
-                    tick={{ fill: '#64748B', fontSize: 9, fontFamily: 'JetBrains Mono' }}
+                    tick={{ fill: tickColor, fontSize: 9, fontFamily: 'JetBrains Mono' }}
                     axisLine={false}
                     tickLine={false}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#090E1A',
-                      borderColor: '#1E293B',
-                      borderRadius: '4px',
-                      fontSize: '10px',
-                      fontFamily: 'JetBrains Mono',
-                    }}
+                    contentStyle={tooltipStyle}
                     formatter={(value, name) => [
                       `${Number(value ?? 0).toLocaleString()} rms/d`,
                       String(name ?? ''),
@@ -975,11 +985,11 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
             </div>
           </div>
 
-          {/* Chart 5: Supply Share by Branch (Donut Chart) */}
-          <div className="rounded border border-slate-800/90 bg-[#0B111E] p-3">
+          {/* Chart 5: Supply Share by Hub (Donut Chart) */}
+          <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3">
             <div className="flex items-center justify-between gap-1 mb-2">
-              <span className="text-[11px] font-medium text-slate-200 truncate">
-                5. Supply Share by Branch
+              <span className="text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                5. Supply Share by Hub
               </span>
               <span className="font-mono text-[10px] text-slate-500 tabular-nums">
                 {Math.round(totalNetworkReams / 1000)}k tot
@@ -999,7 +1009,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                       innerRadius={28}
                       outerRadius={48}
                       paddingAngle={2}
-                      stroke="#0B111E"
+                      stroke={isLight ? '#FFFFFF' : '#0B111E'}
                       strokeWidth={1.5}
                       isAnimationActive={false}
                     >
@@ -1008,13 +1018,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                       ))}
                     </Pie>
                     <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#090E1A',
-                        borderColor: '#1E293B',
-                        borderRadius: '4px',
-                        fontSize: '10px',
-                        fontFamily: 'JetBrains Mono',
-                      }}
+                      contentStyle={tooltipStyle}
                       formatter={(value) => [
                         `${Number(value ?? 0).toLocaleString()} reams`,
                         'Stock',
@@ -1028,7 +1032,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                 {supplyShareData.map((item) => (
                   <div
                     key={item.name}
-                    className="flex items-center justify-between gap-1 text-slate-300"
+                    className="flex items-center justify-between gap-1 text-slate-700 dark:text-slate-300"
                   >
                     <span className="inline-flex items-center gap-1.5">
                       <span
@@ -1038,14 +1042,14 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                       <span
                         className={
                           item.name === selected.branchId
-                            ? 'text-amber-400 font-semibold'
-                            : 'text-slate-300'
+                            ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                            : 'text-slate-700 dark:text-slate-300'
                         }
                       >
                         {item.name}
                       </span>
                     </span>
-                    <span className="text-slate-400">{item.sharePct}%</span>
+                    <span className="text-slate-500 dark:text-slate-400">{item.sharePct}%</span>
                   </div>
                 ))}
               </div>
@@ -1054,12 +1058,12 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
         </div>
       )}
 
-      {/* VIEW 3: TABLE (SORTABLE 5-BRANCH DATA GRID) */}
+      {/* VIEW 3: TABLE (SORTABLE 5-HUB DATA GRID) */}
       {viewMode === 'table' && (
-        <div className="rounded border border-slate-800/90 bg-[#0B111E] overflow-hidden">
-          <div className="px-3.5 py-2 border-b border-slate-800/80 bg-[#090E1A] flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-slate-200">
-              5-Branch Analytics Data Grid
+        <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] overflow-hidden">
+          <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-800/80 bg-slate-50 dark:bg-[#090E1A] flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-slate-800 dark:text-slate-200">
+              5-Hub Analytics Data Grid
             </span>
             <span className="font-mono text-[10px] text-slate-500">
               Click column to sort
@@ -1069,10 +1073,10 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
           <div className="overflow-x-auto sentry-scroll">
             <table className="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
               <thead>
-                <tr className="border-b border-slate-800 bg-[#090E1A] text-[10px] text-slate-400">
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090E1A] text-[10px] text-slate-500 dark:text-slate-400">
                   {(
                     [
-                      { key: 'branchId', label: 'Branch', align: 'left' },
+                      { key: 'branchId', label: 'Hub', align: 'left' },
                       { key: 'currentReams', label: 'Stock', align: 'right' },
                       { key: 'dailyBurnRate', label: 'Burn', align: 'right' },
                       { key: 'effectiveDosDays', label: 'DoS', align: 'right' },
@@ -1085,7 +1089,7 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                       <button
                         type="button"
                         onClick={() => handleSort(col.key)}
-                        className={`inline-flex items-center gap-1 hover:text-slate-100 transition-colors ${
+                        className={`inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 transition-colors ${
                           col.align === 'right' ? 'flex-row-reverse ml-auto' : ''
                         }`}
                       >
@@ -1100,57 +1104,59 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
                 </tr>
               </thead>
 
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
                 {sortedPredictions.map((p) => {
                   const isSelected = p.branchId === selected.branchId;
                   const statusBadge =
                     p.restockUrgency === 'CRITICAL'
-                      ? 'border-red-500/40 bg-red-500/10 text-red-300'
+                      ? 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
                       : p.restockUrgency === 'ELEVATED'
-                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300';
 
                   return (
                     <tr
                       key={p.branchId}
                       onClick={() => onSelectBranch(p.branchId)}
                       className={`cursor-pointer transition-colors ${
-                        isSelected ? 'bg-slate-800/70' : 'hover:bg-slate-800/35'
+                        isSelected
+                          ? 'bg-slate-100 dark:bg-slate-800/70'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/35'
                       }`}
                     >
-                      <td className="px-2.5 py-2 font-semibold text-slate-100 whitespace-nowrap">
+                      <td className="px-2.5 py-2 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         {p.branchId}
                       </td>
-                      <td className="px-2.5 py-2 text-right text-slate-200 whitespace-nowrap">
+                      <td className="px-2.5 py-2 text-right text-slate-800 dark:text-slate-200 whitespace-nowrap">
                         {p.currentReams.toLocaleString()}
                       </td>
-                      <td className="px-2.5 py-2 text-right text-slate-400 whitespace-nowrap">
+                      <td className="px-2.5 py-2 text-right text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {p.dailyBurnRate.toLocaleString()}/d
                       </td>
                       <td
                         className={`px-2.5 py-2 text-right whitespace-nowrap ${
                           p.effectiveDosDays < p.leadTimeDays
-                            ? 'text-red-400'
+                            ? 'text-red-600 dark:text-red-400'
                             : p.effectiveDosDays < p.leadTimeDays + 4
-                              ? 'text-amber-400'
-                              : 'text-emerald-400'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
                         }`}
                       >
                         {p.effectiveDosDays.toFixed(1)}d
                       </td>
-                      <td className="px-2.5 py-2 text-right text-slate-400 whitespace-nowrap">
+                      <td className="px-2.5 py-2 text-right text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {p.reorderPointReams.toLocaleString()}
                       </td>
-                      <td className="px-2.5 py-2 text-right text-slate-300 whitespace-nowrap">
+                      <td className="px-2.5 py-2 text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {p.eoqReams.toLocaleString()}
                       </td>
                       <td
                         className={`px-2.5 py-2 text-right font-semibold whitespace-nowrap ${
                           p.stockoutRiskPct >= 70
-                            ? 'text-red-400'
+                            ? 'text-red-600 dark:text-red-400'
                             : p.stockoutRiskPct >= 35
-                              ? 'text-amber-400'
-                              : 'text-emerald-400'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
                         }`}
                       >
                         {p.stockoutRiskPct}%
@@ -1173,45 +1179,47 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
 
       {/* VIEW 4: EXPORT (ONE-CLICK CSV & JSON DOWNLOADS + LIVE PAYLOAD PREVIEW) */}
       {viewMode === 'export' && (
-        <div className="rounded border border-slate-800/90 bg-[#0B111E] divide-y divide-slate-800/80">
-          <div className="px-3.5 py-2.5 bg-[#090E1A] flex items-center justify-between gap-2">
+        <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] divide-y divide-slate-200 dark:divide-slate-800/80">
+          <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#090E1A] flex items-center justify-between gap-2">
             <div>
-              <div className="text-xs font-semibold text-slate-100">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Export Live Analytics Dataset
               </div>
-              <div className="text-[11px] text-slate-400">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Includes active What-If surge ({demandSurgePct > 0 ? `+${demandSurgePct}%` : `${demandSurgePct}%`}) & 7-day forecast
               </div>
             </div>
-            <span className="font-mono text-[10px] text-emerald-400">5 rows</span>
+            <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+              5 hubs
+            </span>
           </div>
 
           <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
               type="button"
               onClick={handleDownloadCsv}
-              className="flex items-center justify-center gap-2 rounded border border-amber-500/50 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 transition-colors"
+              className="flex items-center justify-center gap-2 rounded border border-amber-500/50 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors"
             >
-              <FileSpreadsheet className="h-4 w-4 text-amber-400 shrink-0" />
+              <FileSpreadsheet className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <span>Download CSV</span>
             </button>
 
             <button
               type="button"
               onClick={handleDownloadJson}
-              className="flex items-center justify-center gap-2 rounded border border-emerald-500/45 bg-emerald-500/10 px-3 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+              className="flex items-center justify-center gap-2 rounded border border-emerald-500/45 bg-emerald-500/10 px-3 py-2.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
             >
-              <FileCode2 className="h-4 w-4 text-emerald-400 shrink-0" />
+              <FileCode2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <span>Download JSON</span>
             </button>
           </div>
 
           <div className="p-3 space-y-1.5">
-            <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+            <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
               <span>LIVE JSON PREVIEW</span>
-              <span>{predictions.length} branches</span>
+              <span>{predictions.length} hubs</span>
             </div>
-            <pre className="max-h-[180px] overflow-auto sentry-scroll rounded border border-slate-800 bg-[#090E1A] p-2.5 font-mono text-[10px] leading-relaxed text-slate-300">
+            <pre className="max-h-[180px] overflow-auto sentry-scroll rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090E1A] p-2.5 font-mono text-[10px] leading-relaxed text-slate-700 dark:text-slate-300">
               {liveJsonPreview}
             </pre>
           </div>
@@ -1219,18 +1227,18 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
       )}
 
       {/* One-Click Auto-Restock / Dispatch Action (Always Accessible) */}
-      <div className="rounded border border-slate-800/90 bg-[#0B111E] p-3.5 space-y-2.5">
+      <div className="rounded border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0B111E] p-3.5 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="text-xs font-medium text-slate-200">
+            <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
               Autonomous Inventory Action ({selected.branchId})
             </div>
             <div className="text-[11px] text-slate-500">
               Recommended{' '}
-              <span className="font-mono text-amber-400">
+              <span className="font-mono text-amber-600 dark:text-amber-400">
                 +{selected.recommendedRestockQty.toLocaleString()} reams
               </span>{' '}
-              · Logs to Agent Trace
+              (₹{estRestockCostLakhs}L) · Agent Trace
             </div>
           </div>
           <button
@@ -1244,20 +1252,20 @@ export const InventoryPredictorTab: React.FC<InventoryPredictorTabProps> = ({
         </div>
 
         {recentForBranch.length > 0 && (
-          <div className="border-t border-slate-800/80 pt-2 space-y-1.5">
+          <div className="border-t border-slate-200 dark:border-slate-800/80 pt-2 space-y-1.5">
             {recentForBranch.map((rec) => (
               <div
                 key={rec.id}
                 className="flex items-center justify-between gap-2 text-[11px] font-mono"
               >
-                <span className="text-emerald-400 truncate">
+                <span className="text-emerald-600 dark:text-emerald-400 truncate">
                   {rec.id} · +{rec.recommended_reams.toLocaleString()} reams (from{' '}
                   {rec.source_branch_id})
                 </span>
                 <button
                   type="button"
                   onClick={onOpenAgentTrace}
-                  className="inline-flex items-center gap-1 text-amber-400 hover:underline whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0"
                 >
                   <Bot className="h-3 w-3" />
                   <span>Trace</span>
