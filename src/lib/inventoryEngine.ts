@@ -12,9 +12,9 @@ import {
 
 /**
  * Checkpoint 2: Data Science Inventory Predictor & Autonomous Restock Engine.
- * Computes live Days-of-Supply (DoS), EOQ, 7-day demand curves, and dynamically
- * spikes Stockout Risk % whenever inbound CP1 shipments experience delays,
- * PACKET_LOSS, or BREAKDOWN anomalies.
+ * Computes live Days-of-Supply (DoS), statistical Mean/StdDev(σ)/Z-Score,
+ * Safety Stock = Z * σ * sqrt(Lead Time), Reorder Point (ROP), EOQ,
+ * backtested MAPE/RMSE model accuracy, and CSV analytics export.
  */
 
 interface BranchOperationalProfile {
@@ -24,6 +24,8 @@ interface BranchOperationalProfile {
   unitHoldingCost: number;
   orderSetupCost: number;
   leadTimeDays: number;
+  /** 14-day historical demand observations for statistical stdDev & backtest metrics */
+  historicalBurnSamples: number[];
 }
 
 const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
@@ -34,6 +36,9 @@ const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
     unitHoldingCost: 0.42,
     orderSetupCost: 320,
     leadTimeDays: 2,
+    historicalBurnSamples: [
+      3210, 3540, 3380, 3190, 3620, 3450, 3290, 3510, 3410, 3340, 3680, 3260, 3420, 3390,
+    ],
   },
   STM: {
     dailyBurnRate: 2850,
@@ -42,6 +47,9 @@ const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
     unitHoldingCost: 0.48,
     orderSetupCost: 290,
     leadTimeDays: 2,
+    historicalBurnSamples: [
+      2710, 2980, 2820, 2690, 3050, 2890, 2760, 2940, 2830, 2790, 3010, 2740, 2880, 2810,
+    ],
   },
   UTC: {
     dailyBurnRate: 2600,
@@ -49,7 +57,10 @@ const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
     reorderPointReams: 14000,
     unitHoldingCost: 0.4,
     orderSetupCost: 275,
-    leadTimeDays: 2.5,
+    leadTimeDays: 3,
+    historicalBurnSamples: [
+      2440, 2730, 2590, 2480, 2780, 2640, 2510, 2690, 2580, 2530, 2740, 2490, 2620, 2580,
+    ],
   },
   NSH: {
     dailyBurnRate: 2950,
@@ -58,6 +69,9 @@ const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
     unitHoldingCost: 0.44,
     orderSetupCost: 300,
     leadTimeDays: 2,
+    historicalBurnSamples: [
+      2810, 3090, 2940, 2790, 3160, 2980, 2860, 3040, 2920, 2880, 3110, 2840, 2970, 2910,
+    ],
   },
   AKR: {
     dailyBurnRate: 2450,
@@ -66,8 +80,18 @@ const BRANCH_PROFILES: Record<string, BranchOperationalProfile> = {
     unitHoldingCost: 0.38,
     orderSetupCost: 310,
     leadTimeDays: 3,
+    historicalBurnSamples: [
+      2310, 2580, 2440, 2320, 2630, 2490, 2370, 2530, 2430, 2390, 2590, 2350, 2470, 2430,
+    ],
   },
 };
+
+export interface WhatIfScenarioParams {
+  /** Percentage demand surge/drop in [-30, 100] */
+  demandSurgePct?: number;
+  /** Supplier lead time override in [1, 14] days */
+  leadTimeDays?: number;
+}
 
 export function createInitialWarehouseInventory(branches: Branch[]): WarehouseInventoryRecord[] {
   const nowIso = new Date().toISOString();
@@ -79,6 +103,7 @@ export function createInitialWarehouseInventory(branches: Branch[]): WarehouseIn
       unitHoldingCost: 0.42,
       orderSetupCost: 300,
       leadTimeDays: 2,
+      historicalBurnSamples: [2400, 2600, 2480, 2520, 2550, 2450, 2500],
     };
 
     return {
@@ -98,19 +123,79 @@ export function createInitialWarehouseInventory(branches: Branch[]): WarehouseIn
   });
 }
 
+function computeSampleStats(samples: number[]): { mean: number; stdDev: number } {
+  if (samples.length === 0) return { mean: 2500, stdDev: 180 };
+  const mean = samples.reduce((acc, v) => acc + v, 0) / samples.length;
+  const variance =
+    samples.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / Math.max(1, samples.length - 1);
+  return {
+    mean: Math.round(mean),
+    stdDev: Math.max(85, Math.round(Math.sqrt(variance))),
+  };
+}
+
 /**
  * Evaluates live Data Science predictions for a single Dunder Mifflin branch,
- * factoring in live inbound CP1 shipment health.
+ * factoring in What-If Scenario Sliders and live inbound CP1 shipment health.
  */
 export function evaluateBranchPrediction(
   record: WarehouseInventoryRecord,
-  shipments: Shipment[]
+  shipments: Shipment[],
+  whatIf: WhatIfScenarioParams = {}
 ): BranchPredictionMetrics {
-  const burnRate = Math.max(400, record.daily_burn_rate);
+  const demandSurgePct = Math.max(-30, Math.min(100, whatIf.demandSurgePct ?? 0));
+  const leadTimeDays = Math.max(
+    1,
+    Math.min(14, Math.round((whatIf.leadTimeDays ?? record.lead_time_days) * 10) / 10)
+  );
+
+  const baseBurnRate = Math.max(400, record.daily_burn_rate);
+  const effectiveBurnRate = Math.max(
+    250,
+    Math.round(baseBurnRate * (1 + demandSurgePct / 100))
+  );
   const currentReams = Math.max(0, record.current_reams);
 
-  // Exact formula: Days-of-Supply (DoS) = current_reams / daily_burn_rate
-  const baseDosDays = Math.round((currentReams / burnRate) * 10) / 10;
+  // Statistical Analysis on historical daily demand
+  const profile = BRANCH_PROFILES[record.branch_id];
+  const samples = profile?.historicalBurnSamples ?? [
+    baseBurnRate * 0.94,
+    baseBurnRate * 1.05,
+    baseBurnRate * 0.98,
+    baseBurnRate * 1.03,
+    baseBurnRate * 0.96,
+    baseBurnRate * 1.04,
+    baseBurnRate,
+  ];
+  const { mean: historicalMean, stdDev: baseSigma } = computeSampleStats(samples);
+  const stdDevSigma = Math.max(
+    90,
+    Math.round(baseSigma * (1 + Math.max(0, demandSurgePct) * 0.004))
+  );
+
+  const burnZScore =
+    Math.round(((effectiveBurnRate - historicalMean) / Math.max(1, baseSigma)) * 100) / 100;
+  const zScoreAnomalyFlag: 'NOMINAL' | 'SURGE_ANOMALY' | 'DROP_ANOMALY' =
+    burnZScore >= 1.8
+      ? 'SURGE_ANOMALY'
+      : burnZScore <= -1.8
+        ? 'DROP_ANOMALY'
+        : 'NOMINAL';
+
+  // Safety Stock Formula: Z_0.95 (1.65) * sigma * sqrt(Lead Time)
+  const serviceLevelZ = 1.65;
+  const safetyStockReams = Math.max(
+    2000,
+    Math.round((serviceLevelZ * stdDevSigma * Math.sqrt(leadTimeDays)) / 100) * 100
+  );
+
+  // Dynamic Reorder Point (ROP) = (Effective Daily Burn * Lead Time) + Safety Stock
+  const reorderPointReams = Math.round(
+    (effectiveBurnRate * leadTimeDays + safetyStockReams) / 100
+  ) * 100;
+
+  // Days-of-Supply (DoS) = current_reams / effective_daily_burn_rate
+  const baseDosDays = Math.round((currentReams / effectiveBurnRate) * 10) / 10;
 
   // Evaluate CP1 inbound shipments targeting this branch
   const inboundShipments = shipments.filter((s) => s.destinationBranchId === record.branch_id);
@@ -125,10 +210,9 @@ export function evaluateBranchPrediction(
     const isHighRisk = s.delayRiskScore >= 50 || s.anomaly === 'ROUTE_DEVIATION';
 
     if (isBreakdown || isPacketLoss || isHighRisk) {
-      const cargoDays = s.reamsCount / burnRate;
+      const cargoDays = s.reamsCount / effectiveBurnRate;
       const baseSeverity = isBreakdown ? 34 : isPacketLoss ? 24 : 16;
       const cargoWeight = Math.min(18, Math.round(cargoDays * 4.5));
-      // Rerouting mitigates ~30% of raw stockout impact once agent engages
       const mitigationFactor = s.reroutedByAgent ? 0.65 : 1.0;
       const riskSpikePct = Math.round((baseSeverity + cargoWeight) * mitigationFactor);
 
@@ -152,39 +236,57 @@ export function evaluateBranchPrediction(
 
   // Effective DoS drops when expected inbound replenishment is stalled
   const effectiveReams = Math.max(0, currentReams - delayedInboundReams * 0.35);
-  const effectiveDosDays = Math.round((effectiveReams / burnRate) * 10) / 10;
+  const effectiveDosDays = Math.round((effectiveReams / effectiveBurnRate) * 10) / 10;
 
-  // Baseline DoS Risk (logistic curve around leadTime + safety days)
-  const targetMinDos = record.lead_time_days + 5.5; // ~7.5 - 8.5 days safe floor
+  // Stockout Risk % incorporates DoS relative to Lead Time + Safety margin + CP1 disruption spike
+  const safeFloorDays = leadTimeDays + 3.5;
   let baseStockRisk = 8;
-  if (baseDosDays <= 2) {
-    baseStockRisk = 82;
-  } else if (baseDosDays < targetMinDos) {
-    baseStockRisk = Math.round(14 + ((targetMinDos - baseDosDays) / targetMinDos) * 62);
-  } else if (baseDosDays < 12) {
-    baseStockRisk = Math.round(8 + ((12 - baseDosDays) / 4.5) * 10);
+  if (effectiveDosDays <= leadTimeDays * 0.6) {
+    baseStockRisk = 86;
+  } else if (effectiveDosDays < safeFloorDays) {
+    baseStockRisk = Math.round(14 + ((safeFloorDays - effectiveDosDays) / safeFloorDays) * 68);
+  } else if (effectiveDosDays < safeFloorDays + 4) {
+    baseStockRisk = Math.round(8 + ((safeFloorDays + 4 - effectiveDosDays) / 4) * 10);
   }
 
   const stockoutRiskPct = Math.max(4, Math.min(99, baseStockRisk + inboundDelayImpactPct));
 
-  // Classic Wilson EOQ formula: sqrt((2 * D * S) / H)
-  const annualDemand = burnRate * 365;
+  // Classic Wilson EOQ formula: sqrt((2 * D * S) / H) using What-If adjusted annual demand
+  const annualDemand = effectiveBurnRate * 365;
   const rawEoq = Math.sqrt(
     (2 * annualDemand * record.order_setup_cost) / Math.max(0.1, record.unit_holding_cost)
   );
   const eoqReams = Math.max(4000, Math.round(rawEoq / 500) * 500);
 
-  // Restock Recommendation accounts for EOQ + delayed inbound buffer + safety gap
-  const safetyGap = Math.max(0, record.reorder_point_reams - currentReams);
+  // Restock Recommendation accounts for EOQ + ROP shortfall + delayed inbound buffer
+  const ropShortfall = Math.max(0, reorderPointReams - currentReams);
   const recommendedRestockQty =
-    Math.round((eoqReams + safetyGap * 0.65 + delayedInboundReams * 0.5) / 500) * 500;
+    Math.round((eoqReams + ropShortfall * 0.65 + delayedInboundReams * 0.5) / 500) * 500;
 
   const restockUrgency: 'NOMINAL' | 'ELEVATED' | 'CRITICAL' =
-    stockoutRiskPct >= 70 || effectiveDosDays < 4.5
+    stockoutRiskPct >= 70 || effectiveDosDays < leadTimeDays
       ? 'CRITICAL'
-      : stockoutRiskPct >= 35 || effectiveDosDays < 7.5
+      : stockoutRiskPct >= 35 || currentReams <= reorderPointReams
         ? 'ELEVATED'
         : 'NOMINAL';
+
+  // Rolling Holt-Winters / Moving Average Backtest Accuracy (MAPE % & RMSE)
+  let absPctErrSum = 0;
+  let sqErrSum = 0;
+  let backtestCount = 0;
+  for (let i = 3; i < samples.length; i++) {
+    const predicted = (samples[i - 1] + samples[i - 2] + samples[i - 3]) / 3;
+    const actual = samples[i];
+    const err = actual - predicted;
+    absPctErrSum += Math.abs(err) / Math.max(1, actual);
+    sqErrSum += err * err;
+    backtestCount++;
+  }
+  const baseMape = backtestCount > 0 ? (absPctErrSum / backtestCount) * 100 : 4.2;
+  const baseRmse = backtestCount > 0 ? Math.sqrt(sqErrSum / backtestCount) : 165;
+  const surgeVarianceFactor = 1 + Math.abs(demandSurgePct) * 0.005;
+  const mapePct = Math.round(baseMape * surgeVarianceFactor * 10) / 10;
+  const rmseReams = Math.round(baseRmse * surgeVarianceFactor);
 
   // 7-Day Demand & Stock Trajectory Forecast
   const forecast7Day: DemandForecastPoint[] = [];
@@ -198,13 +300,12 @@ export function evaluateBranchPrediction(
   let runningBaseline = currentReams;
 
   for (let d = 1; d <= 7; d++) {
-    const demand = Math.round(burnRate * weekdayFactors[d - 1]);
-    // Under disruption, delayed cargo amplifies drawdown pressure on local stock
+    const demand = Math.round(effectiveBurnRate * weekdayFactors[d - 1]);
     const disruptionDrain = d <= 3 ? Math.round(delayedInboundReams * 0.14) : 0;
     runningProjected = Math.max(0, runningProjected - demand - disruptionDrain);
     runningBaseline = Math.max(
       0,
-      runningBaseline - demand + (d === 2 || d === 4 ? healthyInboundPerDay : 0)
+      runningBaseline - Math.round(baseBurnRate * weekdayFactors[d - 1]) + (d === 2 || d === 4 ? healthyInboundPerDay : 0)
     );
 
     forecast7Day.push({
@@ -212,7 +313,7 @@ export function evaluateBranchPrediction(
       projected_stock: runningProjected,
       baseline_stock: runningBaseline,
       projected_demand: demand,
-      safety_threshold: record.safety_stock_reams,
+      safety_threshold: safetyStockReams,
     });
   }
 
@@ -222,9 +323,16 @@ export function evaluateBranchPrediction(
     city: record.city,
     state: record.state,
     currentReams,
-    dailyBurnRate: burnRate,
-    safetyStockReams: record.safety_stock_reams,
-    reorderPointReams: record.reorder_point_reams,
+    baseDailyBurnRate: baseBurnRate,
+    dailyBurnRate: effectiveBurnRate,
+    demandSurgePct,
+    leadTimeDays,
+    meanDailyBurn: historicalMean,
+    stdDevSigma,
+    burnZScore,
+    zScoreAnomalyFlag,
+    safetyStockReams,
+    reorderPointReams,
     baseDosDays,
     effectiveDosDays,
     stockoutRiskPct,
@@ -233,8 +341,127 @@ export function evaluateBranchPrediction(
     eoqReams,
     recommendedRestockQty,
     restockUrgency,
+    mapePct,
+    rmseReams,
     forecast7Day,
   };
+}
+
+/**
+ * Generates an RFC-4180 compliant CSV exporting the 5-branch Data Science & Forecast dataset.
+ */
+export function buildInventoryAnalyticsCsv(predictions: BranchPredictionMetrics[]): string {
+  const headers = [
+    'branch_code',
+    'branch_name',
+    'city',
+    'state',
+    'current_reams',
+    'daily_burn_rate',
+    'demand_surge_pct',
+    'lead_time_days',
+    'mean_daily_burn',
+    'std_dev_sigma',
+    'burn_z_score',
+    'z_anomaly_flag',
+    'safety_stock_reams',
+    'reorder_point_reams',
+    'base_dos_days',
+    'effective_dos_days',
+    'eoq_reams',
+    'recommended_restock_reams',
+    'stockout_risk_pct',
+    'inbound_delay_impact_pct',
+    'mape_pct',
+    'rmse_reams',
+    'forecast_d1_stock',
+    'forecast_d2_stock',
+    'forecast_d3_stock',
+    'forecast_d4_stock',
+    'forecast_d5_stock',
+    'forecast_d6_stock',
+    'forecast_d7_stock',
+  ];
+
+  const escapeCsv = (val: string | number) => {
+    const str = String(val);
+    return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+  };
+
+  const rows = predictions.map((p) => [
+    p.branchId,
+    p.branchName,
+    p.city,
+    p.state,
+    p.currentReams,
+    p.dailyBurnRate,
+    p.demandSurgePct,
+    p.leadTimeDays,
+    p.meanDailyBurn,
+    p.stdDevSigma,
+    p.burnZScore,
+    p.zScoreAnomalyFlag,
+    p.safetyStockReams,
+    p.reorderPointReams,
+    p.baseDosDays,
+    p.effectiveDosDays,
+    p.eoqReams,
+    p.recommendedRestockQty,
+    p.stockoutRiskPct,
+    p.inboundDelayImpactPct,
+    p.mapePct,
+    p.rmseReams,
+    ...p.forecast7Day.map((f) => f.projected_stock),
+  ]);
+
+  return [
+    headers.map(escapeCsv).join(','),
+    ...rows.map((r) => r.map(escapeCsv).join(',')),
+  ].join('\n');
+}
+
+/**
+ * Generates structured JSON exporting live 5-branch analytics, statistical metrics,
+ * What-If scenario parameters, and 7-day forecasts.
+ */
+export function buildInventoryAnalyticsJson(predictions: BranchPredictionMetrics[]): string {
+  const payload = {
+    exported_at: new Date().toISOString(),
+    system: 'PAPER-SENTRY Inventory Predictor',
+    scenario: {
+      demand_surge_pct: predictions[0]?.demandSurgePct ?? 0,
+      lead_time_days_active: predictions.map((p) => ({
+        branch: p.branchId,
+        lead_time_days: p.leadTimeDays,
+      })),
+    },
+    branches: predictions.map((p) => ({
+      branch_code: p.branchId,
+      branch_name: p.branchName,
+      location: `${p.city}, ${p.state}`,
+      status: p.restockUrgency,
+      live_stock_reams: p.currentReams,
+      daily_burn_rate: p.dailyBurnRate,
+      days_of_supply: p.effectiveDosDays,
+      reorder_point_reams: p.reorderPointReams,
+      safety_stock_reams: p.safetyStockReams,
+      eoq_reams: p.eoqReams,
+      recommended_restock_reams: p.recommendedRestockQty,
+      stockout_risk_pct: p.stockoutRiskPct,
+      inbound_delay_impact_pct: p.inboundDelayImpactPct,
+      statistics: {
+        mean_daily_burn: p.meanDailyBurn,
+        std_dev_sigma: p.stdDevSigma,
+        z_score: p.burnZScore,
+        z_anomaly_flag: p.zScoreAnomalyFlag,
+        mape_pct: p.mapePct,
+        rmse_reams: p.rmseReams,
+      },
+      impacted_inbound_shipments: p.impactedShipments,
+      forecast_7_day: p.forecast7Day,
+    })),
+  };
+  return JSON.stringify(payload, null, 2);
 }
 
 export interface AutoRestockOutcome {
@@ -265,14 +492,17 @@ export function runAutoRestockDispatch(
 
   const donor = donorCandidates[0]?.rec ?? inventory[0];
   const restockQty = targetMetrics.recommendedRestockQty;
-  const donorTransferQty = Math.min(Math.round(restockQty * 0.45), Math.max(0, donor.current_reams - donor.safety_stock_reams));
+  const donorTransferQty = Math.min(
+    Math.round(restockQty * 0.45),
+    Math.max(0, donor.current_reams - donor.safety_stock_reams)
+  );
   const millOrderQty = Math.max(0, restockQty - donorTransferQty);
   const nowIso = new Date().toISOString();
 
   const impactedLabel =
     targetMetrics.impactedShipments.length > 0
       ? targetMetrics.impactedShipments.map((s) => `${s.id} (${s.anomaly})`).join(', ')
-      : `Burn ${targetMetrics.dailyBurnRate.toLocaleString()}/d`;
+      : `Burn ${targetMetrics.dailyBurnRate.toLocaleString()}/d (Z=${targetMetrics.burnZScore.toFixed(2)})`;
 
   const triggerReason =
     targetMetrics.impactedShipments.length > 0
@@ -301,7 +531,7 @@ export function runAutoRestockDispatch(
     },
     {
       phase: 'REASON',
-      content: `EOQ=${targetMetrics.eoqReams.toLocaleString()} reams · Donor ${donor.branch_id} holds ${donor.current_reams.toLocaleString()} reams (surplus ${(donor.current_reams - donor.safety_stock_reams).toLocaleString()})`,
+      content: `EOQ=${targetMetrics.eoqReams.toLocaleString()} · ROP=${targetMetrics.reorderPointReams.toLocaleString()} · Donor ${donor.branch_id} holds ${donor.current_reams.toLocaleString()} reams`,
     },
     {
       phase: 'TOOL_CALL',
@@ -325,6 +555,7 @@ export function runAutoRestockDispatch(
       donorBranchId: donor.branch_id,
       recommendedReams: restockQty,
       eoqReams: targetMetrics.eoqReams,
+      reorderPointReams: targetMetrics.reorderPointReams,
       stockoutRiskBefore: targetMetrics.stockoutRiskPct,
     },
     corporate_memo: {

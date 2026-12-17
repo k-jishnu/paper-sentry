@@ -185,7 +185,14 @@ export interface BranchPredictionMetrics {
   city: string;
   state: string;
   currentReams: number;
+  baseDailyBurnRate: number;
   dailyBurnRate: number;
+  demandSurgePct: number;
+  leadTimeDays: number;
+  meanDailyBurn: number;
+  stdDevSigma: number;
+  burnZScore: number;
+  zScoreAnomalyFlag: 'NOMINAL' | 'SURGE_ANOMALY' | 'DROP_ANOMALY';
   safetyStockReams: number;
   reorderPointReams: number;
   baseDosDays: number;
@@ -196,6 +203,8 @@ export interface BranchPredictionMetrics {
   eoqReams: number;
   recommendedRestockQty: number;
   restockUrgency: 'NOMINAL' | 'ELEVATED' | 'CRITICAL';
+  mapePct: number;
+  rmseReams: number;
   forecast7Day: DemandForecastPoint[];
 }
 

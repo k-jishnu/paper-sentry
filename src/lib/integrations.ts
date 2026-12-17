@@ -11,9 +11,14 @@ import {
 
 /**
  * Real Supabase JS Client & Gemini API Integration Hooks.
- * Reads VITE_SUPABASE_URL + VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY).
- * Logs all Supabase responses/errors directly to the browser console and emits
- * live Cloud Sync status updates for the command header badge.
+ * Aligns strictly with the 6 live Supabase tables:
+ *  - branches: code, name, lat, lng, paper_inventory, daily_burn_rate, reorder_point, standby_trucks
+ *  - shipments: id, truck_code, driver_name, origin_branch, dest_branch, sku, cargo_reams, status,
+ *               current_lat, current_lng, speed, cargo_temp, eta_minutes, risk_score, packet_seq
+ *  - warehouse_inventory: branch_code, sku, current_reams, daily_burn_rate, reorder_point, unit_cost
+ *  - restock_recommendations: branch_code, sku, predicted_days_left, recommended_qty, status, reasoning
+ *  - telemetry_packets: shipment_id, packet_seq, network_status, lat, lng, speed, cargo_temp, geofence_status, risk_score, recorded_at
+ *  - agent_actions: shipment_id, trigger_reason, reasoning_trace, tool_called, action_payload, status
  */
 
 export type CloudSyncStatus = 'local' | 'syncing' | 'synced' | 'error';
@@ -23,6 +28,14 @@ export interface CloudSyncInfo {
   lastError: string | null;
   lastSyncedAt: string | null;
 }
+
+const BRANCH_DEFAULT_SKU: Record<string, string> = {
+  SCR: 'Dunder Mifflin 20lb Copy Paper',
+  STM: '10,000 Reams Premium Bond',
+  UTC: 'High-Gloss Brochure Stock',
+  NSH: 'Sabre Printer Paper (Palette B)',
+  AKR: 'Dunder Mifflin Recycled Copy 20lb',
+};
 
 type EnvRecord = Record<string, string | undefined>;
 
@@ -107,46 +120,27 @@ export function getIntegrationConfig(): IntegrationConfig {
   };
 }
 
-// Halts background tick flooding when Postgres returns 42501 (permission denied) until user retries or triggers manual action
-let writesHaltedDueToPermission = false;
-let entityTickWritesHaltedDueToPermission = false;
+// Halts 1.4s background tick flooding only when Postgres returns 42501; resets on manual actions & Sync
+let telemetryTickHalted = false;
+let shipmentTickHalted = false;
+let shipmentSyncInFlight = false;
+let branchSyncInFlight = false;
+const missingAnonGrants = new Set<string>();
 
-/**
- * Verifies Supabase connectivity on mount or manual retry so the header badge reflects live status.
- */
-export async function verifySupabaseConnection(): Promise<void> {
-  const client = getSupabaseClient();
-  if (!client) {
-    writesHaltedDueToPermission = false;
-    entityTickWritesHaltedDueToPermission = false;
-    updateSyncInfo({
-      status: 'local',
-      lastError: null,
-      lastSyncedAt: null,
-    });
-    return;
-  }
+function isPermissionDeniedError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'code' in err &&
+      (err as { code?: string }).code === '42501'
+  );
+}
 
-  writesHaltedDueToPermission = false;
-  entityTickWritesHaltedDueToPermission = false;
-  updateSyncInfo({ ...currentSyncInfo, status: 'syncing' });
-
-  const { error } = await client
-    .from('telemetry_packets')
-    .select('packet_seq')
-    .limit(1);
-
-  if (error) {
-    if (error.code === '42501') {
-      writesHaltedDueToPermission = true;
-    }
-    console.error('[Supabase Connection Check Error]', error);
+function recordSyncedIfHealthy() {
+  if (missingAnonGrants.size > 0) {
     updateSyncInfo({
       status: 'error',
-      lastError:
-        error.code === '42501'
-          ? '42501: Run GRANT SELECT, INSERT ON public.telemetry_packets, public.agent_actions TO anon; in Supabase SQL Editor, then click to retry.'
-          : `${error.code ?? 'ERR'}: ${error.message}`,
+      lastError: `Run GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anon; (${Array.from(missingAnonGrants).join(', ')})`,
       lastSyncedAt: currentSyncInfo.lastSyncedAt,
     });
     return;
@@ -159,48 +153,93 @@ export async function verifySupabaseConnection(): Promise<void> {
   });
 }
 
-// Remembers which column naming style the user's Supabase table uses
-let telemetryRowStyle: 'rich_snake' | 'snake' | 'camel' | 'minimal_snake' = 'rich_snake';
-let agentRowStyle: 'snake' | 'camel' | 'minimal_snake' = 'snake';
+function handleTableError(table: string, operation: string, error: unknown) {
+  if (isPermissionDeniedError(error)) {
+    const firstSeen = !missingAnonGrants.has(table);
+    missingAnonGrants.add(table);
+    if (firstSeen) {
+      console.warn(
+        `[Supabase ${table} ${operation}] Permission denied (42501) for anon role. Run in Supabase SQL Editor: GRANT SELECT, INSERT, UPDATE, DELETE ON public.${table} TO anon, authenticated;`,
+        error
+      );
+    }
+    recordSyncedIfHealthy();
+    return;
+  }
 
-function formatTelemetryRow(
-  p: TelemetryPacket,
-  style: 'rich_snake' | 'snake' | 'camel' | 'minimal_snake'
-): Record<string, unknown> {
-  if (style === 'camel') {
-    return {
-      shipmentId: p.shipmentId,
-      packet_seq: p.packet_seq,
-      network_status: p.network_status,
-      lat: p.lat,
-      lng: p.lng,
-      speed: p.speed,
-      cargo_temp: p.cargo_temp,
-    };
+  const errObj = error as { code?: string; message?: string };
+  console.error(`[Supabase ${table} ${operation} error]`, error);
+  updateSyncInfo({
+    status: 'error',
+    lastError: `${errObj?.code ?? 'ERR'}: ${errObj?.message ?? 'Supabase request failed'}`,
+    lastSyncedAt: currentSyncInfo.lastSyncedAt,
+  });
+}
+
+/**
+ * Verifies Supabase connectivity and table privileges across all 6 tables on mount or manual retry.
+ */
+export async function verifySupabaseConnection(): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) {
+    telemetryTickHalted = false;
+    shipmentTickHalted = false;
+    missingAnonGrants.clear();
+    updateSyncInfo({
+      status: 'local',
+      lastError: null,
+      lastSyncedAt: null,
+    });
+    return;
   }
-  if (style === 'minimal_snake') {
-    return {
-      shipment_id: p.shipmentId,
-      packet_seq: p.packet_seq,
-      network_status: p.network_status,
-      lat: p.lat,
-      lng: p.lng,
-      speed: p.speed,
-      cargo_temp: p.cargo_temp,
-    };
+
+  telemetryTickHalted = false;
+  shipmentTickHalted = false;
+  missingAnonGrants.clear();
+  updateSyncInfo({ ...currentSyncInfo, status: 'syncing' });
+
+  const checks: Array<{ table: string; col: string }> = [
+    { table: 'telemetry_packets', col: 'packet_seq' },
+    { table: 'agent_actions', col: 'status' },
+    { table: 'branches', col: 'code' },
+    { table: 'shipments', col: 'id' },
+    { table: 'warehouse_inventory', col: 'branch_code' },
+    { table: 'restock_recommendations', col: 'branch_code' },
+  ];
+
+  const results = await Promise.all(
+    checks.map(async ({ table, col }) => {
+      const { error } = await client.from(table).select(col).limit(1);
+      return { table, error };
+    })
+  );
+
+  let nonPermissionError: { code?: string; message?: string } | null = null;
+  for (const { table, error } of results) {
+    if (!error) continue;
+    if (error.code === '42501') {
+      if (table === 'telemetry_packets') telemetryTickHalted = true;
+      if (table === 'shipments') shipmentTickHalted = true;
+      handleTableError(table, 'select', error);
+    } else {
+      nonPermissionError = error;
+      console.error(`[Supabase ${table} Connection Check Error]`, error);
+    }
   }
-  if (style === 'snake') {
-    return {
-      shipment_id: p.shipmentId,
-      packet_seq: p.packet_seq,
-      network_status: p.network_status,
-      lat: p.lat,
-      lng: p.lng,
-      speed: p.speed,
-      cargo_temp: p.cargo_temp,
-      timestamp: p.timestamp,
-    };
+
+  if (nonPermissionError) {
+    updateSyncInfo({
+      status: 'error',
+      lastError: `${nonPermissionError.code ?? 'ERR'}: ${nonPermissionError.message ?? 'Connection check failed'}`,
+      lastSyncedAt: currentSyncInfo.lastSyncedAt,
+    });
+    return;
   }
+
+  recordSyncedIfHealthy();
+}
+
+function formatTelemetryRow(p: TelemetryPacket): Record<string, unknown> {
   return {
     shipment_id: p.shipmentId,
     packet_seq: p.packet_seq,
@@ -222,92 +261,23 @@ export async function persistTelemetryToSupabase(
   packetOrBatch: TelemetryPacket | TelemetryPacket[]
 ): Promise<void> {
   const client = getSupabaseClient();
-  if (!client || writesHaltedDueToPermission) return;
+  if (!client || telemetryTickHalted) return;
 
   const packets = Array.isArray(packetOrBatch) ? packetOrBatch : [packetOrBatch];
   if (packets.length === 0) return;
 
-  const rows = packets.map((p) => formatTelemetryRow(p, telemetryRowStyle));
+  const rows = packets.map(formatTelemetryRow);
   const { error } = await client.from('telemetry_packets').insert(rows);
 
   if (!error) {
-    updateSyncInfo({
-      status: 'synced',
-      lastError: null,
-      lastSyncedAt: new Date().toISOString(),
-    });
-    return;
-  }
-
-  // If schema differs slightly, adapt once and retry
-  if (error.code === 'PGRST204') {
-    const nextStyle =
-      error.message.includes('shipment_id') ? 'camel' : 'minimal_snake';
-    const retryRows = packets.map((p) => formatTelemetryRow(p, nextStyle));
-    const retry = await client.from('telemetry_packets').insert(retryRows);
-    if (!retry.error) {
-      telemetryRowStyle = nextStyle;
-      updateSyncInfo({
-        status: 'synced',
-        lastError: null,
-        lastSyncedAt: new Date().toISOString(),
-      });
-      return;
-    }
-    console.error('[Supabase telemetry_packets insert error]', retry.error);
-    updateSyncInfo({
-      status: 'error',
-      lastError: `${retry.error.code ?? 'ERR'}: ${retry.error.message}`,
-      lastSyncedAt: currentSyncInfo.lastSyncedAt,
-    });
+    recordSyncedIfHealthy();
     return;
   }
 
   if (error.code === '42501') {
-    writesHaltedDueToPermission = true;
+    telemetryTickHalted = true;
   }
-  console.error('[Supabase telemetry_packets insert error]', error);
-  updateSyncInfo({
-    status: 'error',
-    lastError:
-      error.code === '42501'
-        ? '42501: Run GRANT SELECT, INSERT ON public.telemetry_packets, public.agent_actions TO anon; in Supabase SQL Editor, then click to retry.'
-        : `${error.code ?? 'ERR'}: ${error.message}`,
-    lastSyncedAt: currentSyncInfo.lastSyncedAt,
-  });
-}
-
-function formatAgentRow(
-  action: AgentAction,
-  style: 'snake' | 'camel' | 'minimal_snake'
-): Record<string, unknown> {
-  if (style === 'camel') {
-    return {
-      shipmentId: action.shipmentId,
-      trigger_reason: action.trigger_reason,
-      reasoning_trace: action.reasoning_trace,
-      tool_called: action.tool_called,
-      action_payload: action.action_payload,
-      timestamp: action.timestamp,
-    };
-  }
-  if (style === 'minimal_snake') {
-    return {
-      shipment_id: action.shipmentId,
-      trigger_reason: action.trigger_reason,
-      reasoning_trace: action.reasoning_trace,
-      tool_called: action.tool_called,
-      action_payload: action.action_payload,
-    };
-  }
-  return {
-    shipment_id: action.shipmentId,
-    trigger_reason: action.trigger_reason,
-    reasoning_trace: action.reasoning_trace,
-    tool_called: action.tool_called,
-    action_payload: action.action_payload,
-    timestamp: action.timestamp,
-  };
+  handleTableError('telemetry_packets', 'insert', error);
 }
 
 /**
@@ -317,49 +287,370 @@ export async function persistAgentActionToSupabase(action: AgentAction): Promise
   const client = getSupabaseClient();
   if (!client) return;
 
-  const { error } = await client
-    .from('agent_actions')
-    .insert(formatAgentRow(action, agentRowStyle));
+  const { error } = await client.from('agent_actions').insert({
+    shipment_id: action.shipmentId,
+    trigger_reason: action.trigger_reason,
+    reasoning_trace: action.reasoning_trace,
+    tool_called: action.tool_called,
+    action_payload: action.action_payload,
+    status: 'EXECUTED',
+  });
 
   if (!error) {
-    updateSyncInfo({
-      status: 'synced',
-      lastError: null,
-      lastSyncedAt: new Date().toISOString(),
-    });
+    recordSyncedIfHealthy();
     return;
   }
 
-  if (error.code === 'PGRST204') {
-    const nextStyle =
-      error.message.includes('shipment_id') ? 'camel' : 'minimal_snake';
-    const retry = await client
-      .from('agent_actions')
-      .insert(formatAgentRow(action, nextStyle));
-    if (!retry.error) {
-      agentRowStyle = nextStyle;
-      updateSyncInfo({
-        status: 'synced',
-        lastError: null,
-        lastSyncedAt: new Date().toISOString(),
-      });
-      return;
+  handleTableError('agent_actions', 'insert', error);
+}
+
+/**
+ * Upserts rows into a Supabase table, falling back cleanly if the conflict column
+ * doesn't have an explicit UNIQUE constraint (`42P10`: manual select -> update / insert).
+ */
+async function upsertOrSyncByKey(
+  client: SupabaseClient,
+  table: string,
+  conflictCol: string,
+  rows: Record<string, unknown>[]
+): Promise<{ ok: boolean; error: unknown | null }> {
+  const { error } = await client.from(table).upsert(rows, { onConflict: conflictCol });
+  if (!error) {
+    return { ok: true, error: null };
+  }
+
+  // Handle missing UNIQUE/PK constraint on conflictCol cleanly
+  if (error.code === '42P10') {
+    const { data: existing, error: selErr } = await client
+      .from(table)
+      .select(conflictCol);
+
+    if (selErr) {
+      return { ok: false, error: selErr };
     }
-    console.error('[Supabase agent_actions insert error]', retry.error);
-    updateSyncInfo({
-      status: 'error',
-      lastError: `${retry.error.code ?? 'ERR'}: ${retry.error.message}`,
-      lastSyncedAt: currentSyncInfo.lastSyncedAt,
-    });
-    return;
+
+    const existingKeys = new Set(
+      ((existing ?? []) as unknown as Record<string, unknown>[]).map((r) =>
+        String(r[conflictCol] ?? '')
+      )
+    );
+
+    const toInsert = rows.filter((r) => !existingKeys.has(String(r[conflictCol] ?? '')));
+    const toUpdate = rows.filter((r) => existingKeys.has(String(r[conflictCol] ?? '')));
+
+    if (toInsert.length > 0) {
+      const { error: insErr } = await client.from(table).insert(toInsert);
+      if (insErr) return { ok: false, error: insErr };
+    }
+
+    for (const row of toUpdate) {
+      const keyVal = row[conflictCol];
+      const { error: updErr } = await client
+        .from(table)
+        .update(row)
+        .eq(conflictCol, keyVal);
+      if (updErr) return { ok: false, error: updErr };
+    }
+
+    return { ok: true, error: null };
   }
 
-  console.error('[Supabase agent_actions insert error]', error);
-  updateSyncInfo({
-    status: 'error',
-    lastError: `${error.code ?? 'ERR'}: ${error.message}`,
-    lastSyncedAt: currentSyncInfo.lastSyncedAt,
-  });
+  return { ok: false, error };
+}
+
+/**
+ * Upserts all 5 Dunder Mifflin branches into `public.branches`:
+ * code, name, lat, lng, paper_inventory, daily_burn_rate, reorder_point, standby_trucks
+ */
+export async function upsertBranchesToSupabase(
+  branches: Branch[],
+  inventoryRecords: WarehouseInventoryRecord[] = []
+): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || branches.length === 0 || branchSyncInFlight) return false;
+  branchSyncInFlight = true;
+
+  try {
+    const rows = branches.map((b) => {
+      const inv = inventoryRecords.find((r) => r.branch_id === b.id);
+      return {
+        code: b.id,
+        name: b.name,
+        lat: b.lat,
+        lng: b.lng,
+        paper_inventory: b.inventoryReams,
+        daily_burn_rate: inv?.daily_burn_rate ?? 2800,
+        reorder_point: inv?.reorder_point_reams ?? 15000,
+        standby_trucks: b.backupTrucksAvailable,
+      };
+    });
+
+    const { ok, error } = await upsertOrSyncByKey(client, 'branches', 'code', rows);
+    if (!ok && error) {
+      handleTableError('branches', 'upsert', error);
+      return false;
+    }
+    missingAnonGrants.delete('branches');
+    recordSyncedIfHealthy();
+    return true;
+  } catch (err) {
+    console.error('[Supabase branches upsert error]', err);
+    return false;
+  } finally {
+    branchSyncInFlight = false;
+  }
+}
+
+/**
+ * Upserts all active shipments into `public.shipments`:
+ * id, truck_code, driver_name, origin_branch, dest_branch, sku, cargo_reams, status,
+ * current_lat, current_lng, speed, cargo_temp, eta_minutes, risk_score, packet_seq
+ */
+export async function upsertShipmentsToSupabase(
+  shipments: Shipment[],
+  options: { isBackgroundTick?: boolean } = {}
+): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || shipments.length === 0) return false;
+  if (options.isBackgroundTick && (shipmentTickHalted || shipmentSyncInFlight)) {
+    return false;
+  }
+
+  if (!options.isBackgroundTick) {
+    shipmentTickHalted = false;
+  }
+
+  shipmentSyncInFlight = true;
+
+  try {
+    const rows = shipments.map((s) => ({
+      id: s.id,
+      truck_code: s.truckUnit,
+      driver_name: s.driver,
+      origin_branch: s.originBranchId,
+      dest_branch: s.destinationBranchId,
+      sku: s.cargo,
+      cargo_reams: s.reamsCount,
+      status: s.status,
+      current_lat: s.lat,
+      current_lng: s.lng,
+      speed: s.speed,
+      cargo_temp: s.cargo_temp,
+      eta_minutes: s.riskBreakdown.predictedEtaMinutes,
+      risk_score: s.delayRiskScore,
+      packet_seq: s.packet_seq,
+    }));
+
+    const { ok, error } = await upsertOrSyncByKey(client, 'shipments', 'id', rows);
+    if (!ok && error) {
+      if (isPermissionDeniedError(error)) {
+        shipmentTickHalted = true;
+      }
+      handleTableError('shipments', 'upsert', error);
+      return false;
+    }
+
+    shipmentTickHalted = false;
+    missingAnonGrants.delete('shipments');
+    recordSyncedIfHealthy();
+    return true;
+  } catch (err) {
+    console.error('[Supabase shipments upsert error]', err);
+    return false;
+  } finally {
+    shipmentSyncInFlight = false;
+  }
+}
+
+export interface InventorySyncResult {
+  records: WarehouseInventoryRecord[];
+  source: 'supabase' | 'local';
+  note?: string;
+}
+
+function buildWarehouseInventoryRow(rec: WarehouseInventoryRecord): Record<string, unknown> {
+  return {
+    branch_code: rec.branch_id,
+    sku: BRANCH_DEFAULT_SKU[rec.branch_id] ?? 'Dunder Mifflin 20lb Copy Paper',
+    current_reams: rec.current_reams,
+    daily_burn_rate: rec.daily_burn_rate,
+    reorder_point: rec.reorder_point_reams,
+    unit_cost: Number((rec.unit_holding_cost * 10).toFixed(2)),
+  };
+}
+
+/**
+ * Upserts all 5 rows into `public.warehouse_inventory`:
+ * branch_code, sku, current_reams, daily_burn_rate, reorder_point, unit_cost
+ */
+export async function syncWarehouseInventoryToSupabase(
+  records: WarehouseInventoryRecord[]
+): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || records.length === 0) return false;
+
+  try {
+    const rows = records.map(buildWarehouseInventoryRow);
+    const { ok, error } = await upsertOrSyncByKey(
+      client,
+      'warehouse_inventory',
+      'branch_code',
+      rows
+    );
+    if (!ok && error) {
+      handleTableError('warehouse_inventory', 'upsert', error);
+      return false;
+    }
+    missingAnonGrants.delete('warehouse_inventory');
+    recordSyncedIfHealthy();
+    return true;
+  } catch (err) {
+    console.error('[Supabase warehouse_inventory upsert error]', err);
+    return false;
+  }
+}
+
+/**
+ * Syncs `public.warehouse_inventory`. On load/Sync, populates all 5 warehouse rows into
+ * Supabase if empty (or upserts when forceUpsert=true), and returns synced stock values.
+ */
+export async function fetchWarehouseInventoryFromSupabase(
+  fallbackRecords: WarehouseInventoryRecord[],
+  options: { forceUpsert?: boolean } = {}
+): Promise<InventorySyncResult> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { records: fallbackRecords, source: 'local', note: 'Local mode' };
+  }
+
+  try {
+    if (options.forceUpsert) {
+      const synced = await syncWarehouseInventoryToSupabase(fallbackRecords);
+      return synced
+        ? { records: fallbackRecords, source: 'supabase' }
+        : { records: fallbackRecords, source: 'local', note: 'Local fallback (sync error)' };
+    }
+
+    const { data, error } = await client
+      .from('warehouse_inventory')
+      .select('branch_code, sku, current_reams, daily_burn_rate, reorder_point, unit_cost')
+      .order('branch_code', { ascending: true });
+
+    if (error) {
+      handleTableError('warehouse_inventory', 'select', error);
+      return {
+        records: fallbackRecords,
+        source: 'local',
+        note:
+          error.code === '42501'
+            ? 'Local fallback (42501: grant anon access)'
+            : `Local fallback (${error.code ?? 'error'})`,
+      };
+    }
+    missingAnonGrants.delete('warehouse_inventory');
+
+    // Populate empty table automatically with all 5 branch inventory rows
+    if (!data || data.length === 0) {
+      const synced = await syncWarehouseInventoryToSupabase(fallbackRecords);
+      return synced
+        ? { records: fallbackRecords, source: 'supabase' }
+        : { records: fallbackRecords, source: 'local', note: 'Local fallback (seed error)' };
+    }
+
+    const mapped: WarehouseInventoryRecord[] = fallbackRecords.map((fb) => {
+      const row = (data as Record<string, unknown>[]).find(
+        (r) => String(r.branch_code ?? '').toUpperCase() === fb.branch_id
+      );
+      if (!row) return fb;
+      const unitCost = Number(row.unit_cost ?? fb.unit_holding_cost * 10);
+      return {
+        ...fb,
+        current_reams: Number(row.current_reams ?? fb.current_reams),
+        daily_burn_rate: Number(row.daily_burn_rate ?? fb.daily_burn_rate),
+        reorder_point_reams: Number(row.reorder_point ?? fb.reorder_point_reams),
+        unit_holding_cost: unitCost > 0 ? Number((unitCost / 10).toFixed(2)) : fb.unit_holding_cost,
+        last_synced_at: new Date().toISOString(),
+      };
+    });
+
+    return { records: mapped, source: 'supabase' };
+  } catch (err) {
+    console.error('[Supabase warehouse_inventory fetch error]', err);
+    return { records: fallbackRecords, source: 'local', note: 'Local fallback' };
+  }
+}
+
+/**
+ * Fetches recent restock recommendations from Supabase `restock_recommendations`.
+ */
+export async function fetchRestockRecommendationsFromSupabase(): Promise<RestockRecommendation[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  try {
+    const { data, error } = await client
+      .from('restock_recommendations')
+      .select('branch_code, sku, predicted_days_left, recommended_qty, status, reasoning, created_at')
+      .order('created_at', { ascending: false })
+      .limit(12);
+
+    if (error || !data) {
+      if (error) handleTableError('restock_recommendations', 'select', error);
+      return [];
+    }
+    missingAnonGrants.delete('restock_recommendations');
+
+    return (data as Record<string, unknown>[]).map((row, idx) => ({
+      id: `RST-${idx}-${String(row.branch_code ?? 'SCR')}`,
+      branch_id: String(row.branch_code ?? 'SCR'),
+      branch_name: String(row.sku ?? ''),
+      current_reams: 0,
+      days_of_supply: Number(row.predicted_days_left ?? 0),
+      stockout_risk_pct: 0,
+      recommended_reams: Number(row.recommended_qty ?? 0),
+      eoq_reams: Number(row.recommended_qty ?? 0),
+      source_branch_id: 'SUP',
+      trigger_reason: String(row.reasoning ?? ''),
+      status: row.status === 'PENDING' ? 'PENDING' : 'DISPATCHED',
+      created_at: String(row.created_at ?? new Date().toISOString()),
+    }));
+  } catch (err) {
+    console.error('[Supabase restock_recommendations fetch error]', err);
+    return [];
+  }
+}
+
+/**
+ * Inserts an Auto-Restock recommendation into `public.restock_recommendations`:
+ * branch_code, sku, predicted_days_left, recommended_qty, status, reasoning
+ */
+export async function persistRestockRecommendationToSupabase(
+  rec: RestockRecommendation
+): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+
+  try {
+    const { error } = await client.from('restock_recommendations').insert({
+      branch_code: rec.branch_id,
+      sku: BRANCH_DEFAULT_SKU[rec.branch_id] ?? 'Dunder Mifflin 20lb Copy Paper',
+      predicted_days_left: rec.days_of_supply,
+      recommended_qty: rec.recommended_reams,
+      status: rec.status,
+      reasoning: rec.trigger_reason,
+    });
+
+    if (error) {
+      handleTableError('restock_recommendations', 'insert', error);
+      return false;
+    }
+    missingAnonGrants.delete('restock_recommendations');
+    recordSyncedIfHealthy();
+    return true;
+  } catch (err) {
+    console.error('[Supabase restock_recommendations insert error]', err);
+    return false;
+  }
 }
 
 /**
@@ -389,331 +680,3 @@ export async function fetchGeminiMitigationAdvice(promptContext: {
     return null;
   }
 }
-
-export interface InventorySyncResult {
-  records: WarehouseInventoryRecord[];
-  source: 'supabase' | 'local';
-  note?: string;
-}
-
-/**
- * Loads live branch stock from Supabase `warehouse_inventory`.
- * Seeds the table if empty, and seamlessly falls back to local branch state if
- * the CP2 table is not yet provisioned or RLS-restricted.
- */
-export async function fetchWarehouseInventoryFromSupabase(
-  fallbackRecords: WarehouseInventoryRecord[]
-): Promise<InventorySyncResult> {
-  const client = getSupabaseClient();
-  if (!client) {
-    return { records: fallbackRecords, source: 'local', note: 'Local mode' };
-  }
-
-  try {
-    const { data, error } = await client
-      .from('warehouse_inventory')
-      .select('*')
-      .order('branch_id', { ascending: true });
-
-    if (error) {
-      console.error('[Supabase warehouse_inventory select error]', error);
-      return {
-        records: fallbackRecords,
-        source: 'local',
-        note: `Local fallback (${error.code ?? 'table pending'})`,
-      };
-    }
-
-    if (!data || data.length === 0) {
-      // Seed initial 5 Dunder Mifflin branches into warehouse_inventory
-      const { error: seedError } = await client
-        .from('warehouse_inventory')
-        .upsert(fallbackRecords, { onConflict: 'branch_id' });
-
-      if (seedError) {
-        console.error('[Supabase warehouse_inventory seed error]', seedError);
-        return {
-          records: fallbackRecords,
-          source: 'local',
-          note: `Local fallback (${seedError.code ?? 'seed pending'})`,
-        };
-      }
-      return { records: fallbackRecords, source: 'supabase' };
-    }
-
-    const mapped: WarehouseInventoryRecord[] = fallbackRecords.map((fb) => {
-      const row = (data as Record<string, unknown>[]).find(
-        (r) => String(r.branch_id ?? '').toUpperCase() === fb.branch_id
-      );
-      if (!row) return fb;
-      return {
-        branch_id: fb.branch_id,
-        branch_name: String(row.branch_name ?? fb.branch_name),
-        city: String(row.city ?? fb.city),
-        state: String(row.state ?? fb.state),
-        current_reams: Number(row.current_reams ?? fb.current_reams),
-        daily_burn_rate: Number(row.daily_burn_rate ?? fb.daily_burn_rate),
-        reorder_point_reams: Number(row.reorder_point_reams ?? fb.reorder_point_reams),
-        safety_stock_reams: Number(row.safety_stock_reams ?? fb.safety_stock_reams),
-        unit_holding_cost: Number(row.unit_holding_cost ?? fb.unit_holding_cost),
-        order_setup_cost: Number(row.order_setup_cost ?? fb.order_setup_cost),
-        lead_time_days: Number(row.lead_time_days ?? fb.lead_time_days),
-        last_synced_at: String(row.last_synced_at ?? fb.last_synced_at),
-      };
-    });
-
-    return { records: mapped, source: 'supabase' };
-  } catch (err) {
-    console.error('[Supabase warehouse_inventory fetch error]', err);
-    return { records: fallbackRecords, source: 'local', note: 'Local fallback' };
-  }
-}
-
-/**
- * Upserts updated warehouse_inventory rows to Supabase (logs errors and preserves local fallback).
- */
-export async function syncWarehouseInventoryToSupabase(
-  records: WarehouseInventoryRecord[]
-): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client || records.length === 0) return false;
-
-  try {
-    const { error } = await client
-      .from('warehouse_inventory')
-      .upsert(records, { onConflict: 'branch_id' });
-    if (error) {
-      console.error('[Supabase warehouse_inventory upsert error]', error);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[Supabase warehouse_inventory upsert error]', err);
-    return false;
-  }
-}
-
-/**
- * Fetches recent restock recommendations from Supabase `restock_recommendations`.
- */
-export async function fetchRestockRecommendationsFromSupabase(): Promise<RestockRecommendation[]> {
-  const client = getSupabaseClient();
-  if (!client) return [];
-
-  try {
-    const { data, error } = await client
-      .from('restock_recommendations')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(12);
-
-    if (error || !data) {
-      if (error) console.error('[Supabase restock_recommendations select error]', error);
-      return [];
-    }
-
-    return (data as Record<string, unknown>[]).map((row) => ({
-      id: String(row.id ?? `RST-${Date.now()}`),
-      branch_id: String(row.branch_id ?? 'SCR'),
-      branch_name: String(row.branch_name ?? ''),
-      current_reams: Number(row.current_reams ?? 0),
-      days_of_supply: Number(row.days_of_supply ?? 0),
-      stockout_risk_pct: Number(row.stockout_risk_pct ?? 0),
-      recommended_reams: Number(row.recommended_reams ?? 0),
-      eoq_reams: Number(row.eoq_reams ?? 0),
-      source_branch_id: String(row.source_branch_id ?? 'SCR'),
-      trigger_reason: String(row.trigger_reason ?? ''),
-      status: row.status === 'PENDING' ? 'PENDING' : 'DISPATCHED',
-      created_at: String(row.created_at ?? new Date().toISOString()),
-    }));
-  } catch (err) {
-    console.error('[Supabase restock_recommendations fetch error]', err);
-    return [];
-  }
-}
-
-/**
- * Persists a one-click Auto-Restock / Dispatch recommendation to Supabase `restock_recommendations`.
- */
-export async function persistRestockRecommendationToSupabase(
-  rec: RestockRecommendation
-): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client) return false;
-
-  try {
-    const { error } = await client.from('restock_recommendations').insert({
-      id: rec.id,
-      branch_id: rec.branch_id,
-      branch_name: rec.branch_name,
-      current_reams: rec.current_reams,
-      days_of_supply: rec.days_of_supply,
-      stockout_risk_pct: rec.stockout_risk_pct,
-      recommended_reams: rec.recommended_reams,
-      eoq_reams: rec.eoq_reams,
-      source_branch_id: rec.source_branch_id,
-      trigger_reason: rec.trigger_reason,
-      status: rec.status,
-      created_at: rec.created_at,
-    });
-    if (error) {
-      console.warn('[Supabase restock_recommendations fallback]', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[Supabase restock_recommendations insert error]', err);
-    return false;
-  }
-}
-
-// Tracks any columns absent from user's Supabase schema so PGRST204 self-heals automatically
-const unsupportedBranchColumns = new Set<string>();
-const unsupportedShipmentColumns = new Set<string>();
-
-function stripUnsupportedColumns(
-  rows: Record<string, unknown>[],
-  unsupported: Set<string>
-): Record<string, unknown>[] {
-  if (unsupported.size === 0) return rows;
-  return rows.map((row) => {
-    const cleaned: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(row)) {
-      if (!unsupported.has(k)) {
-        cleaned[k] = v;
-      }
-    }
-    return cleaned;
-  });
-}
-
-function extractMissingColumnName(message: string): string | null {
-  const match = message.match(/Could not find the '([^']+)' column/);
-  return match?.[1] ?? null;
-}
-
-/**
- * Upserts all 5 Dunder Mifflin branches/warehouses into `public.branches`.
- */
-export async function upsertBranchesToSupabase(branches: Branch[]): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client || branches.length === 0) return false;
-
-  const baseRows = branches.map((b) => ({
-    id: b.id,
-    name: b.name,
-    city: b.city,
-    state: b.state,
-    manager: b.manager,
-    lat: b.lat,
-    lng: b.lng,
-    inventory_reams: b.inventoryReams,
-    backup_trucks_available: b.backupTrucksAvailable,
-    status: b.status,
-    updated_at: new Date().toISOString(),
-  }));
-
-  try {
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const payload = stripUnsupportedColumns(baseRows, unsupportedBranchColumns);
-      const { error } = await client.from('branches').upsert(payload, { onConflict: 'id' });
-
-      if (!error) {
-        return true;
-      }
-
-      if (error.code === 'PGRST204') {
-        const missingCol = extractMissingColumnName(error.message);
-        if (missingCol && !unsupportedBranchColumns.has(missingCol)) {
-          unsupportedBranchColumns.add(missingCol);
-          continue;
-        }
-      }
-
-      console.error('[Supabase branches upsert error]', error);
-      return false;
-    }
-    return false;
-  } catch (err) {
-    console.error('[Supabase branches upsert error]', err);
-    return false;
-  }
-}
-
-/**
- * Upserts active trucks/shipments into `public.shipments`.
- * When `isBackgroundTick` is true and Postgres previously returned 42501, waits until
- * user retries or performs a manual Chaos / Add / Agent action to avoid console flooding.
- */
-export async function upsertShipmentsToSupabase(
-  shipments: Shipment[],
-  options: { isBackgroundTick?: boolean } = {}
-): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client || shipments.length === 0) return false;
-  if (options.isBackgroundTick && entityTickWritesHaltedDueToPermission) {
-    return false;
-  }
-
-  if (!options.isBackgroundTick) {
-    entityTickWritesHaltedDueToPermission = false;
-  }
-
-  const nowIso = new Date().toISOString();
-  const baseRows = shipments.map((s) => ({
-    id: s.id,
-    cargo: s.cargo,
-    reams_count: s.reamsCount,
-    driver: s.driver,
-    truck_unit: s.truckUnit,
-    origin_branch_id: s.originBranchId,
-    destination_branch_id: s.destinationBranchId,
-    origin_name: s.originName,
-    destination_name: s.destinationName,
-    current_lat: s.lat,
-    current_lng: s.lng,
-    speed: s.speed,
-    cargo_temp: s.cargo_temp,
-    eta_minutes: s.riskBreakdown.predictedEtaMinutes,
-    risk_score: s.delayRiskScore,
-    status: s.status,
-    anomaly: s.anomaly,
-    packet_seq: s.packet_seq,
-    expected_seq: s.expected_seq,
-    network_status: s.network_status,
-    rerouted_by_agent: s.reroutedByAgent,
-    updated_at: nowIso,
-  }));
-
-  try {
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const payload = stripUnsupportedColumns(baseRows, unsupportedShipmentColumns);
-      const { error } = await client.from('shipments').upsert(payload, { onConflict: 'id' });
-
-      if (!error) {
-        entityTickWritesHaltedDueToPermission = false;
-        return true;
-      }
-
-      if (error.code === 'PGRST204') {
-        const missingCol = extractMissingColumnName(error.message);
-        if (missingCol && !unsupportedShipmentColumns.has(missingCol)) {
-          unsupportedShipmentColumns.add(missingCol);
-          continue;
-        }
-      }
-
-      if (error.code === '42501') {
-        entityTickWritesHaltedDueToPermission = true;
-      }
-      console.error('[Supabase shipments sync error]', error);
-      return false;
-    }
-    return false;
-  } catch (err) {
-    console.error('[Supabase shipments sync error]', err);
-    return false;
-  }
-}
-
-

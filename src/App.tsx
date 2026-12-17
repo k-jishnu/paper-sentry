@@ -66,6 +66,8 @@ export default function App() {
     createInitialWarehouseInventory(createInitialBranches())
   );
   const [selectedBranchId, setSelectedBranchId] = useState<string>('SCR');
+  const [demandSurgePct, setDemandSurgePct] = useState<number>(0);
+  const [leadTimeDaysOverride, setLeadTimeDaysOverride] = useState<number | null>(null);
   const [inventorySyncSource, setInventorySyncSource] = useState<'supabase' | 'local'>('local');
   const [inventorySyncNote, setInventorySyncNote] = useState<string | undefined>(undefined);
   const [restockLogs, setRestockLogs] = useState<RestockRecommendation[]>([]);
@@ -76,37 +78,53 @@ export default function App() {
   const shipmentsRef = useRef(shipments);
   shipmentsRef.current = shipments;
 
-  const loadWarehouseInventory = useCallback(async (fallbackBranches: Branch[]) => {
-    const fallbackRecords = createInitialWarehouseInventory(fallbackBranches);
-    const [invResult, recs] = await Promise.all([
-      fetchWarehouseInventoryFromSupabase(fallbackRecords),
-      fetchRestockRecommendationsFromSupabase(),
-    ]);
-    setWarehouseInventory(invResult.records);
-    setInventorySyncSource(invResult.source);
-    setInventorySyncNote(invResult.note);
+  const warehouseInventoryRef = useRef(warehouseInventory);
+  warehouseInventoryRef.current = warehouseInventory;
 
-    const syncedBranches = branchesRef.current.map((b) => {
-      const match = invResult.records.find((r) => r.branch_id === b.id);
-      return match ? { ...b, inventoryReams: match.current_reams } : b;
-    });
-    setBranches(syncedBranches);
-    void upsertBranchesToSupabase(syncedBranches);
+  const syncAllEntitiesToSupabase = useCallback(
+    async (options: { forceInventoryUpsert?: boolean } = {}) => {
+      const currentBranches = branchesRef.current;
+      const currentInventory = warehouseInventoryRef.current;
+      const currentShipments = shipmentsRef.current;
 
-    if (recs.length > 0) {
-      setRestockLogs(recs);
-    }
-  }, []);
+      const [invResult, recs] = await Promise.all([
+        fetchWarehouseInventoryFromSupabase(currentInventory, {
+          forceUpsert: options.forceInventoryUpsert,
+        }),
+        fetchRestockRecommendationsFromSupabase(),
+      ]);
 
-  // Upsert all 5 branches into public.branches and active shipments into public.shipments on app load
+      setWarehouseInventory(invResult.records);
+      setInventorySyncSource(invResult.source);
+      setInventorySyncNote(invResult.note);
+
+      const syncedBranches = currentBranches.map((b) => {
+        const match = invResult.records.find((r) => r.branch_id === b.id);
+        return match ? { ...b, inventoryReams: match.current_reams } : b;
+      });
+      setBranches(syncedBranches);
+
+      await Promise.all([
+        upsertBranchesToSupabase(syncedBranches, invResult.records),
+        upsertShipmentsToSupabase(currentShipments),
+      ]);
+
+      if (recs.length > 0) {
+        setRestockLogs(recs);
+      }
+    },
+    []
+  );
+
+  // On app load: verify Supabase across all 6 tables, then sync branches, warehouse stock, and shipments
   useEffect(() => {
     const unsubscribe = subscribeCloudSyncStatus(setCloudSync);
-    void verifySupabaseConnection();
-    void upsertBranchesToSupabase(branchesRef.current);
-    void upsertShipmentsToSupabase(shipmentsRef.current);
-    void loadWarehouseInventory(branchesRef.current);
+    void (async () => {
+      await verifySupabaseConnection();
+      await syncAllEntitiesToSupabase({ forceInventoryUpsert: false });
+    })();
     return unsubscribe;
-  }, [loadWarehouseInventory]);
+  }, [syncAllEntitiesToSupabase]);
 
   const autoHealTimerRef = useRef<Map<string, number>>(new Map());
 
@@ -127,25 +145,24 @@ export default function App() {
       s.id === shipmentId ? outcome.updatedShipment : s
     );
 
-    setBranches(outcome.updatedBranches);
-    setWarehouseInventory((prev) => {
-      const next = prev.map((rec) => {
-        const updatedBranch = outcome.updatedBranches.find((b) => b.id === rec.branch_id);
-        return updatedBranch
-          ? {
-              ...rec,
-              current_reams: updatedBranch.inventoryReams,
-              last_synced_at: new Date().toISOString(),
-            }
-          : rec;
-      });
-      void syncWarehouseInventoryToSupabase(next);
-      return next;
+    const nextInventory = warehouseInventoryRef.current.map((rec) => {
+      const updatedBranch = outcome.updatedBranches.find((b) => b.id === rec.branch_id);
+      return updatedBranch
+        ? {
+            ...rec,
+            current_reams: updatedBranch.inventoryReams,
+            last_synced_at: new Date().toISOString(),
+          }
+        : rec;
     });
+
+    setBranches(outcome.updatedBranches);
+    setWarehouseInventory(nextInventory);
     setShipments(updatedShipments);
     setAgentActions((prev) => [outcome.action, ...prev]);
 
-    void upsertBranchesToSupabase(outcome.updatedBranches);
+    void syncWarehouseInventoryToSupabase(nextInventory);
+    void upsertBranchesToSupabase(outcome.updatedBranches, nextInventory);
     void upsertShipmentsToSupabase(updatedShipments);
     void persistAgentActionToSupabase(outcome.action);
   }, []);
@@ -529,26 +546,25 @@ export default function App() {
         : b
     );
 
+    const nextInventory = warehouseInventoryRef.current.map((rec) =>
+      rec.branch_id === newShipment.originBranchId
+        ? {
+            ...rec,
+            current_reams: Math.max(0, rec.current_reams - newShipment.reamsCount),
+            last_synced_at: new Date().toISOString(),
+          }
+        : rec
+    );
+
     setShipments(nextShipments);
     setBranches(nextBranches);
-    setWarehouseInventory((prev) => {
-      const next = prev.map((rec) =>
-        rec.branch_id === newShipment.originBranchId
-          ? {
-              ...rec,
-              current_reams: Math.max(0, rec.current_reams - newShipment.reamsCount),
-              last_synced_at: new Date().toISOString(),
-            }
-          : rec
-      );
-      void syncWarehouseInventoryToSupabase(next);
-      return next;
-    });
+    setWarehouseInventory(nextInventory);
     setNextShipmentNumber((n) => n + 1);
     setSelectedShipmentId(newShipment.id);
     setActiveTab('telemetry');
 
-    void upsertBranchesToSupabase(nextBranches);
+    void upsertBranchesToSupabase(nextBranches, nextInventory);
+    void syncWarehouseInventoryToSupabase(nextInventory);
     void upsertShipmentsToSupabase(nextShipments);
     void persistTelemetryToSupabase({
       shipmentId: newShipment.id,
@@ -580,10 +596,12 @@ export default function App() {
     setAgentActions([]);
     setSelectedShipmentId('trk100');
     setSelectedBranchId('SCR');
+    setDemandSurgePct(0);
+    setLeadTimeDaysOverride(null);
     setNextShipmentNumber(105);
     setIsStreaming(true);
 
-    void upsertBranchesToSupabase(freshBranches);
+    void upsertBranchesToSupabase(freshBranches, freshInventory);
     void upsertShipmentsToSupabase(freshShipments);
     void syncWarehouseInventoryToSupabase(freshInventory);
   }, []);
@@ -610,10 +628,16 @@ export default function App() {
     [shipments]
   );
 
-  // Checkpoint 2: Live Data Science inventory predictions coupled with CP1 shipment states
+  // Checkpoint 2: Live Data Science inventory predictions coupled with What-If sliders & CP1 shipments
   const branchPredictions = useMemo(
-    () => warehouseInventory.map((rec) => evaluateBranchPrediction(rec, shipments)),
-    [warehouseInventory, shipments]
+    () =>
+      warehouseInventory.map((rec) =>
+        evaluateBranchPrediction(rec, shipments, {
+          demandSurgePct,
+          leadTimeDays: leadTimeDaysOverride ?? undefined,
+        })
+      ),
+    [warehouseInventory, shipments, demandSurgePct, leadTimeDaysOverride]
   );
 
   const criticalBranchesCount = useMemo(
@@ -632,7 +656,7 @@ export default function App() {
       setRestockLogs((prev) => [outcome.recommendation, ...prev]);
       setAgentActions((prev) => [outcome.agentAction, ...prev]);
 
-      void upsertBranchesToSupabase(outcome.updatedBranches);
+      void upsertBranchesToSupabase(outcome.updatedBranches, outcome.updatedInventory);
       void syncWarehouseInventoryToSupabase(outcome.updatedInventory);
       void persistRestockRecommendationToSupabase(outcome.recommendation);
       void persistAgentActionToSupabase(outcome.agentAction);
@@ -653,10 +677,10 @@ export default function App() {
         cloudSync={cloudSync}
         onOpenCreateShipment={() => setIsCreateModalOpen(true)}
         onRetryCloudSync={() => {
-          void verifySupabaseConnection();
-          void upsertBranchesToSupabase(branchesRef.current);
-          void upsertShipmentsToSupabase(shipmentsRef.current);
-          void loadWarehouseInventory(branchesRef.current);
+          void (async () => {
+            await verifySupabaseConnection();
+            await syncAllEntitiesToSupabase({ forceInventoryUpsert: true });
+          })();
         }}
       />
 
@@ -798,12 +822,23 @@ export default function App() {
               <InventoryPredictorTab
                 predictions={branchPredictions}
                 selectedBranchId={selectedBranchId}
-                onSelectBranch={setSelectedBranchId}
+                onSelectBranch={(branchId) => {
+                  setSelectedBranchId(branchId);
+                }}
+                demandSurgePct={demandSurgePct}
+                onChangeDemandSurge={setDemandSurgePct}
+                leadTimeDaysOverride={leadTimeDaysOverride}
+                onChangeLeadTimeDays={setLeadTimeDaysOverride}
                 inventorySyncSource={inventorySyncSource}
                 inventorySyncNote={inventorySyncNote}
                 restockLogs={restockLogs}
                 onAutoRestockDispatch={handleAutoRestockDispatch}
-                onRefreshInventory={() => void loadWarehouseInventory(branches)}
+                onRefreshInventory={() => {
+                  void (async () => {
+                    await verifySupabaseConnection();
+                    await syncAllEntitiesToSupabase({ forceInventoryUpsert: true });
+                  })();
+                }}
                 onInspectShipment={(shipmentId) => {
                   setSelectedShipmentId(shipmentId);
                   setActiveTab('telemetry');
