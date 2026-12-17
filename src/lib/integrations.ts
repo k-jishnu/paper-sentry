@@ -120,11 +120,14 @@ export function getIntegrationConfig(): IntegrationConfig {
   };
 }
 
-// Halts 1.4s background tick flooding only when Postgres returns 42501; resets on manual actions & Sync
+// Halts 1.4s background tick flooding on 42501 or transient network outage; resets on manual actions & Sync
 let telemetryTickHalted = false;
 let shipmentTickHalted = false;
+let telemetrySyncInFlight = false;
 let shipmentSyncInFlight = false;
 let branchSyncInFlight = false;
+let networkBackoffUntil = 0;
+let consecutiveNetworkFailures = 0;
 const missingAnonGrants = new Set<string>();
 
 function isPermissionDeniedError(err: unknown): boolean {
@@ -136,7 +139,61 @@ function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
+function isNetworkFetchError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  if (!err) return false;
+  if (err instanceof TypeError) return true;
+  const msg =
+    typeof err === 'string'
+      ? err
+      : typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message ?? '')
+        : '';
+  const details =
+    typeof err === 'object' && 'details' in err
+      ? String((err as { details?: unknown }).details ?? '')
+      : '';
+  const combined = `${msg} ${details}`.toLowerCase();
+  return (
+    combined.includes('failed to fetch') ||
+    combined.includes('networkerror') ||
+    combined.includes('load failed') ||
+    combined.includes('network request failed') ||
+    combined.includes('err_network')
+  );
+}
+
+function isInNetworkBackoff(isBackgroundTick = false): boolean {
+  if (!isBackgroundTick) return false;
+  return Date.now() < networkBackoffUntil;
+}
+
+function resetNetworkBackoff() {
+  networkBackoffUntil = 0;
+  consecutiveNetworkFailures = 0;
+}
+
+function recordNetworkBackoff(context: string) {
+  const firstFailure = consecutiveNetworkFailures === 0;
+  consecutiveNetworkFailures += 1;
+  const delayMs = Math.min(60000, 12000 * Math.pow(2, Math.min(2, consecutiveNetworkFailures - 1)));
+  networkBackoffUntil = Date.now() + delayMs;
+  if (firstFailure) {
+    console.warn(
+      `[Supabase ${context}] Network unreachable (Failed to fetch). Continuing in local resilience mode and retrying in ${Math.round(delayMs / 1000)}s.`
+    );
+  }
+  updateSyncInfo({
+    status: 'local',
+    lastError: 'Supabase network unreachable — running in local resilience mode (click to retry)',
+    lastSyncedAt: currentSyncInfo.lastSyncedAt,
+  });
+}
+
 function recordSyncedIfHealthy() {
+  resetNetworkBackoff();
   if (missingAnonGrants.size > 0) {
     updateSyncInfo({
       status: 'error',
@@ -154,6 +211,11 @@ function recordSyncedIfHealthy() {
 }
 
 function handleTableError(table: string, operation: string, error: unknown) {
+  if (isNetworkFetchError(error)) {
+    recordNetworkBackoff(`${table} ${operation}`);
+    return;
+  }
+
   if (isPermissionDeniedError(error)) {
     const firstSeen = !missingAnonGrants.has(table);
     missingAnonGrants.add(table);
@@ -184,6 +246,7 @@ export async function verifySupabaseConnection(): Promise<void> {
   if (!client) {
     telemetryTickHalted = false;
     shipmentTickHalted = false;
+    resetNetworkBackoff();
     missingAnonGrants.clear();
     updateSyncInfo({
       status: 'local',
@@ -195,6 +258,7 @@ export async function verifySupabaseConnection(): Promise<void> {
 
   telemetryTickHalted = false;
   shipmentTickHalted = false;
+  resetNetworkBackoff();
   missingAnonGrants.clear();
   updateSyncInfo({ ...currentSyncInfo, status: 'syncing' });
 
@@ -207,36 +271,52 @@ export async function verifySupabaseConnection(): Promise<void> {
     { table: 'restock_recommendations', col: 'branch_code' },
   ];
 
-  const results = await Promise.all(
-    checks.map(async ({ table, col }) => {
-      const { error } = await client.from(table).select(col).limit(1);
-      return { table, error };
-    })
-  );
+  try {
+    const results = await Promise.all(
+      checks.map(async ({ table, col }) => {
+        try {
+          const { error } = await client.from(table).select(col).limit(1);
+          return { table, error };
+        } catch (err) {
+          return { table, error: err as { code?: string; message?: string } };
+        }
+      })
+    );
 
-  let nonPermissionError: { code?: string; message?: string } | null = null;
-  for (const { table, error } of results) {
-    if (!error) continue;
-    if (error.code === '42501') {
-      if (table === 'telemetry_packets') telemetryTickHalted = true;
-      if (table === 'shipments') shipmentTickHalted = true;
-      handleTableError(table, 'select', error);
-    } else {
-      nonPermissionError = error;
-      console.error(`[Supabase ${table} Connection Check Error]`, error);
+    let nonPermissionError: { code?: string; message?: string } | null = null;
+    for (const { table, error } of results) {
+      if (!error) continue;
+      if (isNetworkFetchError(error)) {
+        recordNetworkBackoff(`${table} select`);
+        return;
+      }
+      if (error.code === '42501') {
+        if (table === 'telemetry_packets') telemetryTickHalted = true;
+        if (table === 'shipments') shipmentTickHalted = true;
+        handleTableError(table, 'select', error);
+      } else {
+        nonPermissionError = error;
+        console.error(`[Supabase ${table} Connection Check Error]`, error);
+      }
     }
-  }
 
-  if (nonPermissionError) {
-    updateSyncInfo({
-      status: 'error',
-      lastError: `${nonPermissionError.code ?? 'ERR'}: ${nonPermissionError.message ?? 'Connection check failed'}`,
-      lastSyncedAt: currentSyncInfo.lastSyncedAt,
-    });
-    return;
-  }
+    if (nonPermissionError) {
+      updateSyncInfo({
+        status: 'error',
+        lastError: `${nonPermissionError.code ?? 'ERR'}: ${nonPermissionError.message ?? 'Connection check failed'}`,
+        lastSyncedAt: currentSyncInfo.lastSyncedAt,
+      });
+      return;
+    }
 
-  recordSyncedIfHealthy();
+    recordSyncedIfHealthy();
+  } catch (err) {
+    if (isNetworkFetchError(err)) {
+      recordNetworkBackoff('connection check');
+      return;
+    }
+    console.error('[Supabase Connection Check Error]', err);
+  }
 }
 
 function formatTelemetryRow(p: TelemetryPacket): Record<string, unknown> {
@@ -261,23 +341,30 @@ export async function persistTelemetryToSupabase(
   packetOrBatch: TelemetryPacket | TelemetryPacket[]
 ): Promise<void> {
   const client = getSupabaseClient();
-  if (!client || telemetryTickHalted) return;
+  if (!client || telemetryTickHalted || telemetrySyncInFlight || isInNetworkBackoff(true)) return;
 
   const packets = Array.isArray(packetOrBatch) ? packetOrBatch : [packetOrBatch];
   if (packets.length === 0) return;
 
-  const rows = packets.map(formatTelemetryRow);
-  const { error } = await client.from('telemetry_packets').insert(rows);
+  telemetrySyncInFlight = true;
+  try {
+    const rows = packets.map(formatTelemetryRow);
+    const { error } = await client.from('telemetry_packets').insert(rows);
 
-  if (!error) {
-    recordSyncedIfHealthy();
-    return;
-  }
+    if (!error) {
+      recordSyncedIfHealthy();
+      return;
+    }
 
-  if (error.code === '42501') {
-    telemetryTickHalted = true;
+    if (error.code === '42501') {
+      telemetryTickHalted = true;
+    }
+    handleTableError('telemetry_packets', 'insert', error);
+  } catch (err) {
+    handleTableError('telemetry_packets', 'insert', err);
+  } finally {
+    telemetrySyncInFlight = false;
   }
-  handleTableError('telemetry_packets', 'insert', error);
 }
 
 /**
@@ -287,21 +374,25 @@ export async function persistAgentActionToSupabase(action: AgentAction): Promise
   const client = getSupabaseClient();
   if (!client) return;
 
-  const { error } = await client.from('agent_actions').insert({
-    shipment_id: action.shipmentId,
-    trigger_reason: action.trigger_reason,
-    reasoning_trace: action.reasoning_trace,
-    tool_called: action.tool_called,
-    action_payload: action.action_payload,
-    status: 'EXECUTED',
-  });
+  try {
+    const { error } = await client.from('agent_actions').insert({
+      shipment_id: action.shipmentId,
+      trigger_reason: action.trigger_reason,
+      reasoning_trace: action.reasoning_trace,
+      tool_called: action.tool_called,
+      action_payload: action.action_payload,
+      status: 'EXECUTED',
+    });
 
-  if (!error) {
-    recordSyncedIfHealthy();
-    return;
+    if (!error) {
+      recordSyncedIfHealthy();
+      return;
+    }
+
+    handleTableError('agent_actions', 'insert', error);
+  } catch (err) {
+    handleTableError('agent_actions', 'insert', err);
   }
-
-  handleTableError('agent_actions', 'insert', error);
 }
 
 /**
@@ -404,7 +495,7 @@ export async function upsertBranchesToSupabase(
     recordSyncedIfHealthy();
     return true;
   } catch (err) {
-    console.error('[Supabase branches upsert error]', err);
+    handleTableError('branches', 'upsert', err);
     return false;
   } finally {
     branchSyncInFlight = false;
@@ -426,12 +517,16 @@ export async function upsertShipmentsToSupabase(
 
   const client = getSupabaseClient();
   if (!client || shipments.length === 0) return false;
-  if (options.isBackgroundTick && (shipmentTickHalted || shipmentSyncInFlight)) {
+  if (
+    options.isBackgroundTick &&
+    (shipmentTickHalted || shipmentSyncInFlight || isInNetworkBackoff(true))
+  ) {
     return false;
   }
 
   if (!options.isBackgroundTick) {
     shipmentTickHalted = false;
+    resetNetworkBackoff();
   }
 
   shipmentSyncInFlight = true;
@@ -479,7 +574,7 @@ export async function upsertShipmentsToSupabase(
     recordSyncedIfHealthy();
     return true;
   } catch (err) {
-    console.error('[Supabase shipments upsert error]', err);
+    handleTableError('shipments', 'upsert', err);
     return false;
   } finally {
     shipmentSyncInFlight = false;
@@ -529,7 +624,7 @@ export async function syncWarehouseInventoryToSupabase(
     recordSyncedIfHealthy();
     return true;
   } catch (err) {
-    console.error('[Supabase warehouse_inventory upsert error]', err);
+    handleTableError('warehouse_inventory', 'upsert', err);
     return false;
   }
 }
@@ -565,8 +660,9 @@ export async function fetchWarehouseInventoryFromSupabase(
       return {
         records: fallbackRecords,
         source: 'local',
-        note:
-          error.code === '42501'
+        note: isNetworkFetchError(error)
+          ? 'Local fallback (network offline)'
+          : error.code === '42501'
             ? 'Local fallback (42501: grant anon access)'
             : `Local fallback (${error.code ?? 'error'})`,
       };
@@ -611,7 +707,7 @@ export async function fetchWarehouseInventoryFromSupabase(
 
     return { records: mapped, source: 'supabase' };
   } catch (err) {
-    console.error('[Supabase warehouse_inventory fetch error]', err);
+    handleTableError('warehouse_inventory', 'select', err);
     return { records: fallbackRecords, source: 'local', note: 'Local fallback' };
   }
 }
@@ -651,7 +747,7 @@ export async function fetchRestockRecommendationsFromSupabase(): Promise<Restock
       created_at: String(row.created_at ?? new Date().toISOString()),
     }));
   } catch (err) {
-    console.error('[Supabase restock_recommendations fetch error]', err);
+    handleTableError('restock_recommendations', 'select', err);
     return [];
   }
 }
@@ -684,7 +780,7 @@ export async function persistRestockRecommendationToSupabase(
     recordSyncedIfHealthy();
     return true;
   } catch (err) {
-    console.error('[Supabase restock_recommendations insert error]', err);
+    handleTableError('restock_recommendations', 'insert', err);
     return false;
   }
 }

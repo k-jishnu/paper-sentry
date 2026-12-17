@@ -1,10 +1,8 @@
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Layers, Maximize2, Navigation, Satellite } from 'lucide-react';
-import React, { useEffect, useRef, useState } from 'react';
+import { Maximize2 } from 'lucide-react';
+import React, { useEffect, useRef } from 'react';
 import { Branch, Shipment, ThemeMode } from '../lib/types';
-
-export type MapLayerMode = 'satellite' | 'streets' | 'dark';
 
 interface SupplyChainMapProps {
   branches: Branch[];
@@ -14,43 +12,31 @@ interface SupplyChainMapProps {
   theme: ThemeMode;
 }
 
-const ESRI_WORLD_IMAGERY_URL =
-  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
-const ESRI_REFERENCE_LABELS_URL =
-  'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
 const OSM_STREETS_URL = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 
-function getCartoDarkOpsUrl(): string {
-  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
-  const cartoKey = env.VITE_CARTO_API_KEY;
-  return cartoKey
-    ? `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(cartoKey)}`
-    : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
-}
-
-function getTruckStatusColor(s: Shipment, mapLayer: MapLayerMode, theme: ThemeMode): string {
-  const lightSurface = mapLayer === 'streets' || (mapLayer !== 'satellite' && theme === 'light');
+function getTruckStatusColor(s: Shipment, theme: ThemeMode): string {
+  const isLight = theme === 'light';
   if (s.breakdownActive || s.delayRiskScore >= 70 || s.anomaly === 'BREAKDOWN') {
-    return lightSurface ? '#DC2626' : '#EF4444';
+    return isLight ? '#DC2626' : '#EF4444';
   }
   if (s.reroutedByAgent || s.network_status === 'PACKET_LOSS' || s.anomaly !== 'NORMAL') {
-    return lightSurface ? '#D97706' : '#F59E0B';
+    return isLight ? '#D97706' : '#F59E0B';
   }
-  return lightSurface ? '#059669' : '#10B981';
+  return isLight ? '#059669' : '#10B981';
 }
 
-function createBranchDivIcon(branch: Branch, mapLayer: MapLayerMode, theme: ThemeMode): L.DivIcon {
-  const useLightPill = mapLayer === 'streets' && theme === 'light';
+function createBranchDivIcon(branch: Branch, theme: ThemeMode): L.DivIcon {
+  const isLight = theme === 'light';
   const isDispatching = branch.status === 'DISPATCHING';
   const ringColor = isDispatching
-    ? useLightPill
+    ? isLight
       ? '#D97706'
       : '#F59E0B'
-    : useLightPill
+    : isLight
       ? '#0284C7'
       : '#38BDF8';
 
-  const bg = useLightPill
+  const bg = isLight
     ? isDispatching
       ? 'rgba(254, 243, 199, 0.96)'
       : 'rgba(255, 255, 255, 0.96)'
@@ -58,8 +44,8 @@ function createBranchDivIcon(branch: Branch, mapLayer: MapLayerMode, theme: Them
       ? 'rgba(245, 158, 11, 0.22)'
       : 'rgba(9, 14, 26, 0.92)';
 
-  const textColor = useLightPill ? '#0F172A' : '#F8FAFC';
-  const shadow = '0 2px 8px rgba(0, 0, 0, 0.35)';
+  const textColor = isLight ? '#0F172A' : '#F8FAFC';
+  const shadow = '0 2px 8px rgba(0, 0, 0, 0.22)';
 
   return L.divIcon({
     className: 'dm-branch-marker',
@@ -92,24 +78,23 @@ function createBranchDivIcon(branch: Branch, mapLayer: MapLayerMode, theme: Them
 function createTruckDivIcon(
   shipment: Shipment,
   isSelected: boolean,
-  mapLayer: MapLayerMode,
   theme: ThemeMode
 ): L.DivIcon {
-  const useLightPill = mapLayer === 'streets' && theme === 'light';
-  const color = getTruckStatusColor(shipment, mapLayer, theme);
-  const border = isSelected ? (useLightPill ? '#0F172A' : '#F8FAFC') : color;
-  const bg = useLightPill ? '#FFFFFF' : 'rgba(9, 14, 26, 0.95)';
-  const textColor = useLightPill ? '#0F172A' : '#F8FAFC';
+  const isLight = theme === 'light';
+  const color = getTruckStatusColor(shipment, theme);
+  const border = isSelected ? (isLight ? '#0F172A' : '#F8FAFC') : color;
+  const bg = isLight ? '#FFFFFF' : 'rgba(9, 14, 26, 0.95)';
+  const textColor = isLight ? '#0F172A' : '#F8FAFC';
   const ringShadow = isSelected
-    ? '0 0 0 2px rgba(245, 158, 11, 0.38), 0 4px 14px rgba(0, 0, 0, 0.48)'
-    : '0 2px 8px rgba(0, 0, 0, 0.42)';
+    ? '0 0 0 2px rgba(245, 158, 11, 0.38), 0 4px 12px rgba(0, 0, 0, 0.32)'
+    : '0 2px 8px rgba(0, 0, 0, 0.25)';
 
   const radarColor =
     shipment.breakdownActive || shipment.delayRiskScore >= 70
-      ? 'rgba(239, 68, 68, 0.55)'
+      ? 'rgba(220, 38, 38, 0.55)'
       : shipment.reroutedByAgent || shipment.network_status === 'PACKET_LOSS'
-        ? 'rgba(245, 158, 11, 0.52)'
-        : 'rgba(16, 185, 129, 0.48)';
+        ? 'rgba(217, 119, 6, 0.52)'
+        : 'rgba(5, 150, 105, 0.48)';
 
   const showPulse = !shipment.breakdownActive;
 
@@ -162,19 +147,15 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
   onSelectShipment,
   theme,
 }) => {
-  const [mapLayer, setMapLayer] = useState<MapLayerMode>('satellite');
-
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const baseLayerRef = useRef<L.TileLayer | null>(null);
-  const labelLayerRef = useRef<L.TileLayer | null>(null);
   const branchLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const truckMarkersRef = useRef<Map<string, L.Marker>>(new Map());
   const onSelectRef = useRef(onSelectShipment);
   onSelectRef.current = onSelectShipment;
 
-  // Initialize Leaflet Map once centered on India [21.1458, 79.0882], zoom 5
+  // Initialize Leaflet Map once on GPS Streets (OpenStreetMap) centered on India
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -185,19 +166,11 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
       attributionControl: true,
     });
 
-    const baseLayer = L.tileLayer(ESRI_WORLD_IMAGERY_URL, {
-      attribution: '&copy; Esri World Imagery',
-      maxZoom: 18,
+    L.tileLayer(OSM_STREETS_URL, {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19,
     }).addTo(map);
 
-    const labelLayer = L.tileLayer(ESRI_REFERENCE_LABELS_URL, {
-      attribution: '&copy; Esri Boundaries & Places',
-      maxZoom: 18,
-      pane: 'overlayPane',
-    }).addTo(map);
-
-    baseLayerRef.current = baseLayer;
-    labelLayerRef.current = labelLayer;
     branchLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
@@ -212,50 +185,8 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
       truckMarkersRef.current.clear();
       map.remove();
       mapRef.current = null;
-      baseLayerRef.current = null;
-      labelLayerRef.current = null;
     };
   }, []);
-
-  // Swap Google Maps-style Base + Overlay Tile Layers cleanly when mapLayer changes
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
-    if (baseLayerRef.current) {
-      map.removeLayer(baseLayerRef.current);
-      baseLayerRef.current = null;
-    }
-    if (labelLayerRef.current) {
-      map.removeLayer(labelLayerRef.current);
-      labelLayerRef.current = null;
-    }
-
-    if (mapLayer === 'satellite') {
-      baseLayerRef.current = L.tileLayer(ESRI_WORLD_IMAGERY_URL, {
-        attribution: '&copy; Esri World Imagery',
-        maxZoom: 18,
-      }).addTo(map);
-      labelLayerRef.current = L.tileLayer(ESRI_REFERENCE_LABELS_URL, {
-        attribution: '&copy; Esri Reference',
-        maxZoom: 18,
-      }).addTo(map);
-      baseLayerRef.current.bringToBack();
-    } else if (mapLayer === 'streets') {
-      baseLayerRef.current = L.tileLayer(OSM_STREETS_URL, {
-        attribution: '&copy; OpenStreetMap contributors',
-        maxZoom: 19,
-      }).addTo(map);
-      baseLayerRef.current.bringToBack();
-    } else {
-      baseLayerRef.current = L.tileLayer(getCartoDarkOpsUrl(), {
-        attribution: '&copy; OpenStreetMap &copy; CARTO',
-        subdomains: 'abcd',
-        maxZoom: 18,
-      }).addTo(map);
-      baseLayerRef.current.bringToBack();
-    }
-  }, [mapLayer]);
 
   // Render Indian Regional Hub Nodes
   useEffect(() => {
@@ -271,7 +202,7 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
 
     for (const b of branches) {
       const marker = L.marker([b.lat, b.lng], {
-        icon: createBranchDivIcon(b, mapLayer, theme),
+        icon: createBranchDivIcon(b, theme),
         zIndexOffset: 100,
       });
 
@@ -292,26 +223,23 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
 
       marker.addTo(layer);
     }
-  }, [branches, mapLayer, theme]);
+  }, [branches, theme]);
 
-  // Render Highway Corridors with Crisp Halo Under-Stroke, Dashed Amber Reroutes, and Backup Lines
+  // Render Highway Corridors with Crisp Casing, Dashed Amber Reroutes, and Backup Lines
   useEffect(() => {
     const layer = routeLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
 
-    const isStreetLight = mapLayer === 'streets';
-
     for (const s of shipments) {
       const isSelected = s.id === selectedShipmentId;
       const primaryCoords = s.plannedRoute.map((p) => [p.lat, p.lng] as [number, number]);
 
-      // Subtle highway glow/casing under active primary route
       if (isSelected && !s.reroutedByAgent) {
         L.polyline(primaryCoords, {
-          color: isStreetLight ? '#0F172A' : '#FFFFFF',
+          color: '#0F172A',
           weight: 7,
-          opacity: isStreetLight ? 0.18 : 0.3,
+          opacity: 0.2,
           lineCap: 'round',
           lineJoin: 'round',
         }).addTo(layer);
@@ -319,25 +247,18 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
 
       L.polyline(primaryCoords, {
         color: s.reroutedByAgent
-          ? isStreetLight
-            ? '#64748B'
-            : '#94A3B8'
+          ? '#64748B'
           : isSelected
-            ? isStreetLight
-              ? '#0284C7'
-              : '#38BDF8'
-            : isStreetLight
-              ? '#64748B'
-              : '#94A3B8',
+            ? '#0284C7'
+            : '#64748B',
         weight: isSelected && !s.reroutedByAgent ? 3.5 : 2.2,
-        opacity: s.reroutedByAgent ? 0.45 : isSelected ? 0.96 : 0.62,
+        opacity: s.reroutedByAgent ? 0.45 : isSelected ? 0.96 : 0.65,
         lineCap: 'round',
         lineJoin: 'round',
       }).addTo(layer);
 
       if (s.alternateRoute && s.alternateRoute.length > 1) {
         const altCoords = s.alternateRoute.map((p) => [p.lat, p.lng] as [number, number]);
-        // Warm amber highway glow under dashed reroute line
         L.polyline(altCoords, {
           color: '#F59E0B',
           weight: isSelected ? 7.5 : 5.5,
@@ -347,7 +268,7 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
         }).addTo(layer);
 
         L.polyline(altCoords, {
-          color: isStreetLight ? '#D97706' : '#FBBF24',
+          color: '#D97706',
           weight: isSelected ? 3.8 : 2.8,
           opacity: 0.98,
           dashArray: '8, 7',
@@ -366,14 +287,14 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
         }).addTo(layer);
 
         L.polyline(backupCoords, {
-          color: isStreetLight ? '#059669' : '#34D399',
+          color: '#059669',
           weight: 2.6,
           opacity: 0.92,
           dashArray: '4, 6',
         }).addTo(layer);
       }
     }
-  }, [shipments, selectedShipmentId, mapLayer]);
+  }, [shipments, selectedShipmentId]);
 
   // Update Truck Positions Smoothly
   useEffect(() => {
@@ -391,7 +312,7 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
     for (const s of shipments) {
       const isSelected = s.id === selectedShipmentId;
       const existing = truckMarkersRef.current.get(s.id);
-      const icon = createTruckDivIcon(s, isSelected, mapLayer, theme);
+      const icon = createTruckDivIcon(s, isSelected, theme);
 
       if (existing) {
         existing.setLatLng([s.lat, s.lng]);
@@ -410,7 +331,7 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
         truckMarkersRef.current.set(s.id, marker);
       }
     }
-  }, [shipments, selectedShipmentId, mapLayer, theme]);
+  }, [shipments, selectedShipmentId, theme]);
 
   const handleFitFleet = () => {
     const map = mapRef.current;
@@ -419,43 +340,12 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
     map.fitBounds(bounds, { padding: [45, 45] });
   };
 
-  const layerOptions: Array<{ id: MapLayerMode; label: string; icon: React.ReactNode }> = [
-    { id: 'satellite', label: 'Satellite', icon: <Satellite className="h-3 w-3" /> },
-    { id: 'streets', label: 'GPS Streets', icon: <Navigation className="h-3 w-3" /> },
-    { id: 'dark', label: 'Dark Ops', icon: <Layers className="h-3 w-3" /> },
-  ];
-
   return (
     <div className="relative h-full w-full min-h-[420px] bg-slate-100 dark:bg-[#090E1A]">
       <div ref={containerRef} className="h-full w-full z-0" />
 
-      {/* Top-right Map Layer Switcher + Fit India Network */}
-      <div className="absolute top-3 right-3 z-[400] flex flex-wrap items-center justify-end gap-2">
-        <div
-          role="group"
-          aria-label="Map layer switcher"
-          className="inline-flex items-center rounded border border-slate-200 dark:border-slate-700/80 bg-white/95 dark:bg-[#090E1A]/92 p-0.5 backdrop-blur-sm shadow-sm"
-        >
-          {layerOptions.map((opt) => {
-            const active = mapLayer === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setMapLayer(opt.id)}
-                className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/80'
-                }`}
-              >
-                {opt.icon}
-                <span>{opt.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
+      {/* Top-right Map Utility Bar */}
+      <div className="absolute top-3 right-3 z-[400] flex items-center gap-2">
         <button
           type="button"
           onClick={handleFitFleet}
@@ -471,7 +361,7 @@ export const SupplyChainMap: React.FC<SupplyChainMapProps> = ({
         <div className="pointer-events-auto flex flex-wrap items-center gap-1 rounded border border-slate-200 dark:border-slate-700/80 bg-white/95 dark:bg-[#090E1A]/92 p-1 backdrop-blur-sm shadow-sm">
           {shipments.map((s) => {
             const isSelected = s.id === selectedShipmentId;
-            const dotColor = getTruckStatusColor(s, mapLayer, theme);
+            const dotColor = getTruckStatusColor(s, theme);
             return (
               <button
                 key={s.id}

@@ -460,8 +460,8 @@ export default function App() {
       });
 
       setShipments(nextShipments);
-      void persistTelemetryToSupabase(packetsToPersist);
       if (initialBootstrapDoneRef.current) {
+        void persistTelemetryToSupabase(packetsToPersist);
         void upsertShipmentsToSupabase(nextShipments, {
           isBackgroundTick: true,
           branches: branchesRef.current,
