@@ -59,7 +59,7 @@ export const ChaosSimulatorTab: React.FC<ChaosSimulatorTabProps> = ({
                 key={s.id}
                 type="button"
                 onClick={() => onSelectShipment(s.id)}
-                className={`flex-1 min-w-[96px] rounded py-1.5 px-2 text-[11px] font-mono font-medium transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 ${
+                className={`flex-1 min-w-[74px] rounded py-1.5 px-2 text-[11px] font-mono font-medium transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 ${
                   active
                     ? 'bg-slate-800 text-slate-50 border border-slate-700'
                     : 'text-slate-400 hover:text-slate-200 border border-transparent'

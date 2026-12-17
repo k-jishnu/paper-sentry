@@ -144,3 +144,73 @@ export interface IntegrationConfig {
   supabaseConfigured: boolean;
   geminiConfigured: boolean;
 }
+
+export interface WarehouseInventoryRecord {
+  branch_id: string;
+  branch_name: string;
+  city: string;
+  state: string;
+  current_reams: number;
+  daily_burn_rate: number;
+  reorder_point_reams: number;
+  safety_stock_reams: number;
+  unit_holding_cost: number;
+  order_setup_cost: number;
+  lead_time_days: number;
+  last_synced_at: string;
+}
+
+export interface DemandForecastPoint {
+  day: string;
+  projected_stock: number;
+  baseline_stock: number;
+  projected_demand: number;
+  safety_threshold: number;
+}
+
+export interface ImpactedInboundShipment {
+  id: string;
+  truckUnit: string;
+  cargo: string;
+  reamsCount: number;
+  anomaly: AnomalyType;
+  status: ShipmentStatus;
+  delayRiskScore: number;
+  riskSpikePct: number;
+}
+
+export interface BranchPredictionMetrics {
+  branchId: string;
+  branchName: string;
+  city: string;
+  state: string;
+  currentReams: number;
+  dailyBurnRate: number;
+  safetyStockReams: number;
+  reorderPointReams: number;
+  baseDosDays: number;
+  effectiveDosDays: number;
+  stockoutRiskPct: number;
+  inboundDelayImpactPct: number;
+  impactedShipments: ImpactedInboundShipment[];
+  eoqReams: number;
+  recommendedRestockQty: number;
+  restockUrgency: 'NOMINAL' | 'ELEVATED' | 'CRITICAL';
+  forecast7Day: DemandForecastPoint[];
+}
+
+export interface RestockRecommendation {
+  id: string;
+  branch_id: string;
+  branch_name: string;
+  current_reams: number;
+  days_of_supply: number;
+  stockout_risk_pct: number;
+  recommended_reams: number;
+  eoq_reams: number;
+  source_branch_id: string;
+  trigger_reason: string;
+  status: 'DISPATCHED' | 'PENDING';
+  created_at: string;
+}
+

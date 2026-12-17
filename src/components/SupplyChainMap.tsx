@@ -62,8 +62,8 @@ function createTruckDivIcon(shipment: Shipment, isSelected: boolean): L.DivIcon 
 
   return L.divIcon({
     className: 'dm-truck-marker',
-    iconSize: [108, 26],
-    iconAnchor: [54, 13],
+    iconSize: [82, 26],
+    iconAnchor: [41, 13],
     html: `
       <div style="
         display:inline-flex;

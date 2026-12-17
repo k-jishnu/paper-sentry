@@ -44,8 +44,8 @@ export const CreateShipmentModal: React.FC<CreateShipmentModalProps> = ({
   );
 
   const generatedId = useMemo(
-    () => formatTruckShipmentId(destinationBranch.id, nextNumericId),
-    [destinationBranch.id, nextNumericId]
+    () => formatTruckShipmentId(nextNumericId),
+    [nextNumericId]
   );
 
   const estimatedMiles = useMemo(
@@ -303,7 +303,7 @@ export const CreateShipmentModal: React.FC<CreateShipmentModalProps> = ({
             </div>
 
             <div className="rounded border border-slate-800/80 bg-[#0D1422] px-3 py-2 text-[11px] font-mono text-slate-400">
-              Format: trk + {destinationBranch.id.toLowerCase()} + {nextNumericId}
+              Format: trk + {nextNumericId}
             </div>
           </div>
         </form>

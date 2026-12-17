@@ -13,6 +13,7 @@ interface TopKpiHeaderProps {
   selfHealingActive: boolean;
   cloudSync: CloudSyncInfo;
   onOpenCreateShipment: () => void;
+  onRetryCloudSync?: () => void;
 }
 
 export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
@@ -25,6 +26,7 @@ export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
   selfHealingActive,
   cloudSync,
   onOpenCreateShipment,
+  onRetryCloudSync,
 }) => {
   const alertCount = shipments.filter(
     (s) => s.anomaly !== 'NORMAL' || s.delayRiskScore >= 70
@@ -69,7 +71,13 @@ export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
           {/* Supabase Cloud Sync Status Button */}
           <button
             type="button"
-            onClick={() => void verifySupabaseConnection()}
+            onClick={() => {
+              if (onRetryCloudSync) {
+                onRetryCloudSync();
+              } else {
+                void verifySupabaseConnection();
+              }
+            }}
             title={cloudSync.lastError ?? 'Supabase Telemetry Sync (click to re-check)'}
             className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-mono font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               cloudSync.status === 'synced'

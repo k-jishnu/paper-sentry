@@ -69,11 +69,11 @@ export const INITIAL_BRANCHES: Branch[] = [
 ];
 
 /**
- * Formats shipment/truck ID using convention: trk<branch><id>
- * Example: trknsh1000 (trk = truck, nsh = Nashua, NH, 1000 = numeric id)
+ * Formats shipment/truck ID using short convention: trk<id>
+ * Example: trk100, trk101, trk105
  */
-export function formatTruckShipmentId(destinationBranchId: string, numericId: number): string {
-  return `trk${destinationBranchId.toLowerCase()}${numericId}`;
+export function formatTruckShipmentId(numericId: number): string {
+  return `trk${numericId}`;
 }
 
 /**
@@ -176,11 +176,11 @@ interface RawRouteSpec {
 
 const RAW_SHIPMENTS: RawRouteSpec[] = [
   {
-    id: 'trknsh1000',
+    id: 'trk100',
     cargo: 'Sabre Printer Paper (Palette B)',
     reamsCount: 8500,
     driver: 'Roy Anderson',
-    truckUnit: 'TRK-NSH-00',
+    truckUnit: 'TRK-100',
     originBranchId: 'UTC',
     destinationBranchId: 'NSH',
     originName: 'Utica, NY',
@@ -202,11 +202,11 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 190,
   },
   {
-    id: 'trkstm1001',
+    id: 'trk101',
     cargo: '10,000 Reams Premium Bond',
     reamsCount: 10000,
     driver: 'Darryl Philbin',
-    truckUnit: 'TRK-STM-01',
+    truckUnit: 'TRK-101',
     originBranchId: 'SCR',
     destinationBranchId: 'STM',
     originName: 'Scranton, PA',
@@ -228,11 +228,11 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 145,
   },
   {
-    id: 'trkscr1002',
+    id: 'trk102',
     cargo: 'Dunder Mifflin Recycled Copy 20lb',
     reamsCount: 12000,
     driver: 'Lonny Collins',
-    truckUnit: 'TRK-SCR-02',
+    truckUnit: 'TRK-102',
     originBranchId: 'AKR',
     destinationBranchId: 'SCR',
     originName: 'Akron, OH',
@@ -254,11 +254,11 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 215,
   },
   {
-    id: 'trknsh1003',
+    id: 'trk103',
     cargo: 'Executive Cardstock & Stationery',
     reamsCount: 6200,
     driver: 'Hidetoshi Hasagawa',
-    truckUnit: 'TRK-NSH-03',
+    truckUnit: 'TRK-103',
     originBranchId: 'STM',
     destinationBranchId: 'NSH',
     originName: 'Stamford, CT',
@@ -280,11 +280,11 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 165,
   },
   {
-    id: 'trkutc1004',
+    id: 'trk104',
     cargo: 'High-Gloss Brochure Stock',
     reamsCount: 7400,
     driver: 'Glenn Vance',
-    truckUnit: 'TRK-UTC-04',
+    truckUnit: 'TRK-104',
     originBranchId: 'SCR',
     destinationBranchId: 'UTC',
     originName: 'Scranton, PA',
@@ -372,7 +372,7 @@ export interface NewShipmentParams {
  */
 export function buildNewShipment(params: NewShipmentParams): Shipment {
   const { originBranch, destinationBranch, cargo, reamsCount, driver, numericId } = params;
-  const id = formatTruckShipmentId(destinationBranch.id, numericId);
+  const id = formatTruckShipmentId(numericId);
 
   const midLat = (originBranch.lat + destinationBranch.lat) / 2;
   const midLng = (originBranch.lng + destinationBranch.lng) / 2;
@@ -416,7 +416,7 @@ export function buildNewShipment(params: NewShipmentParams): Shipment {
     cargo: cargo.trim() || '20lb Premium Copy Paper',
     reamsCount: Math.max(100, reamsCount),
     driver: driver.trim() || 'Kevin Malone',
-    truckUnit: `TRK-${destinationBranch.id}-${String(numericId).slice(-2)}`,
+    truckUnit: `TRK-${numericId}`,
     originBranchId: originBranch.id,
     destinationBranchId: destinationBranch.id,
     originName: `${originBranch.city}, ${originBranch.state}`,

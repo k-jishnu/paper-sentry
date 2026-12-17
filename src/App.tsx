@@ -1,19 +1,31 @@
-import { Activity, Bot, Flame } from 'lucide-react';
+import { Activity, Bot, Flame, PackageCheck } from 'lucide-react';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentTraceTab } from './components/AgentTraceTab';
 import { ChaosSimulatorTab } from './components/ChaosSimulatorTab';
 import { CreateShipmentModal } from './components/CreateShipmentModal';
+import { InventoryPredictorTab } from './components/InventoryPredictorTab';
 import { TelemetryRiskTab } from './components/TelemetryRiskTab';
 import { TopKpiHeader } from './components/TopKpiHeader';
 import { runAutonomousAgentMitigation } from './lib/agentEngine';
 import {
   CloudSyncInfo,
+  fetchRestockRecommendationsFromSupabase,
+  fetchWarehouseInventoryFromSupabase,
   getCloudSyncInfo,
   persistAgentActionToSupabase,
+  persistRestockRecommendationToSupabase,
   persistTelemetryToSupabase,
   subscribeCloudSyncStatus,
+  syncWarehouseInventoryToSupabase,
+  upsertBranchesToSupabase,
+  upsertShipmentsToSupabase,
   verifySupabaseConnection,
 } from './lib/integrations';
+import {
+  createInitialWarehouseInventory,
+  evaluateBranchPrediction,
+  runAutoRestockDispatch,
+} from './lib/inventoryEngine';
 import { evaluateShipmentRisk } from './lib/mlRiskEngine';
 import {
   createInitialBranches,
@@ -21,36 +33,80 @@ import {
   interpolateAlongRoute,
 } from './lib/mockData';
 import { computeFleetPacketIntegrity, processNetworkTick } from './lib/networkEngine';
-import { AgentAction, Branch, Shipment, ShipmentStatus, TelemetryHistoryPoint, TelemetryPacket } from './lib/types';
+import {
+  AgentAction,
+  Branch,
+  RestockRecommendation,
+  Shipment,
+  ShipmentStatus,
+  TelemetryHistoryPoint,
+  TelemetryPacket,
+  WarehouseInventoryRecord,
+} from './lib/types';
 
 // Lazy-loaded client-only Leaflet map prevents SSR hydration mismatches
 const LazySupplyChainMap = React.lazy(() => import('./components/SupplyChainMap'));
 
-type SidebarTab = 'telemetry' | 'agent' | 'chaos';
+type SidebarTab = 'telemetry' | 'agent' | 'chaos' | 'inventory';
 
 export default function App() {
   const [branches, setBranches] = useState<Branch[]>(() => createInitialBranches());
   const [shipments, setShipments] = useState<Shipment[]>(() => createInitialShipments());
-  const [selectedShipmentId, setSelectedShipmentId] = useState<string>('trknsh1000');
+  const [selectedShipmentId, setSelectedShipmentId] = useState<string>('trk100');
   const [activeTab, setActiveTab] = useState<SidebarTab>('telemetry');
   const [agentActions, setAgentActions] = useState<AgentAction[]>([]);
   const [isStreaming, setIsStreaming] = useState<boolean>(true);
   const [autoHealEnabled, setAutoHealEnabled] = useState<boolean>(true);
   const [cloudSync, setCloudSync] = useState<CloudSyncInfo>(() => getCloudSyncInfo());
   const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
-  const [nextShipmentNumber, setNextShipmentNumber] = useState<number>(1005);
+  const [nextShipmentNumber, setNextShipmentNumber] = useState<number>(105);
 
-  useEffect(() => {
-    const unsubscribe = subscribeCloudSyncStatus(setCloudSync);
-    void verifySupabaseConnection();
-    return unsubscribe;
-  }, []);
+  // Checkpoint 2: Warehouse Inventory Predictor state
+  const [warehouseInventory, setWarehouseInventory] = useState<WarehouseInventoryRecord[]>(() =>
+    createInitialWarehouseInventory(createInitialBranches())
+  );
+  const [selectedBranchId, setSelectedBranchId] = useState<string>('SCR');
+  const [inventorySyncSource, setInventorySyncSource] = useState<'supabase' | 'local'>('local');
+  const [inventorySyncNote, setInventorySyncNote] = useState<string | undefined>(undefined);
+  const [restockLogs, setRestockLogs] = useState<RestockRecommendation[]>([]);
 
   const branchesRef = useRef(branches);
   branchesRef.current = branches;
 
   const shipmentsRef = useRef(shipments);
   shipmentsRef.current = shipments;
+
+  const loadWarehouseInventory = useCallback(async (fallbackBranches: Branch[]) => {
+    const fallbackRecords = createInitialWarehouseInventory(fallbackBranches);
+    const [invResult, recs] = await Promise.all([
+      fetchWarehouseInventoryFromSupabase(fallbackRecords),
+      fetchRestockRecommendationsFromSupabase(),
+    ]);
+    setWarehouseInventory(invResult.records);
+    setInventorySyncSource(invResult.source);
+    setInventorySyncNote(invResult.note);
+
+    const syncedBranches = branchesRef.current.map((b) => {
+      const match = invResult.records.find((r) => r.branch_id === b.id);
+      return match ? { ...b, inventoryReams: match.current_reams } : b;
+    });
+    setBranches(syncedBranches);
+    void upsertBranchesToSupabase(syncedBranches);
+
+    if (recs.length > 0) {
+      setRestockLogs(recs);
+    }
+  }, []);
+
+  // Upsert all 5 branches into public.branches and active shipments into public.shipments on app load
+  useEffect(() => {
+    const unsubscribe = subscribeCloudSyncStatus(setCloudSync);
+    void verifySupabaseConnection();
+    void upsertBranchesToSupabase(branchesRef.current);
+    void upsertShipmentsToSupabase(shipmentsRef.current);
+    void loadWarehouseInventory(branchesRef.current);
+    return unsubscribe;
+  }, [loadWarehouseInventory]);
 
   const autoHealTimerRef = useRef<Map<string, number>>(new Map());
 
@@ -67,11 +123,30 @@ export default function App() {
       'LOCAL_AUTONOMOUS'
     );
 
-    setBranches(outcome.updatedBranches);
-    setShipments((prev) =>
-      prev.map((s) => (s.id === shipmentId ? outcome.updatedShipment : s))
+    const updatedShipments = currentShipments.map((s) =>
+      s.id === shipmentId ? outcome.updatedShipment : s
     );
+
+    setBranches(outcome.updatedBranches);
+    setWarehouseInventory((prev) => {
+      const next = prev.map((rec) => {
+        const updatedBranch = outcome.updatedBranches.find((b) => b.id === rec.branch_id);
+        return updatedBranch
+          ? {
+              ...rec,
+              current_reams: updatedBranch.inventoryReams,
+              last_synced_at: new Date().toISOString(),
+            }
+          : rec;
+      });
+      void syncWarehouseInventoryToSupabase(next);
+      return next;
+    });
+    setShipments(updatedShipments);
     setAgentActions((prev) => [outcome.action, ...prev]);
+
+    void upsertBranchesToSupabase(outcome.updatedBranches);
+    void upsertShipmentsToSupabase(updatedShipments);
     void persistAgentActionToSupabase(outcome.action);
   }, []);
 
@@ -245,6 +320,7 @@ export default function App() {
 
       setShipments(nextShipments);
       void persistTelemetryToSupabase(packetsToPersist);
+      void upsertShipmentsToSupabase(nextShipments, { isBackgroundTick: true });
     }, 1400);
 
     return () => window.clearInterval(intervalId);
@@ -290,7 +366,7 @@ export default function App() {
     };
   }, []);
 
-  // Chaos Handlers (each fires immediate Supabase insert for real-time auditability)
+  // Chaos Handlers (each fires immediate Supabase sync for real-time auditability)
   const handleSimulateDeadZone = useCallback((shipmentId: string) => {
     const target = shipmentsRef.current.find((s) => s.id === shipmentId);
     if (target) {
@@ -306,21 +382,21 @@ export default function App() {
       });
     }
 
-    setShipments((prev) =>
-      prev.map((s) =>
-        s.id === shipmentId
-          ? {
-              ...s,
-              packet_seq: s.packet_seq + 1,
-              deadZoneTicksRemaining: 6,
-              network_status: 'PACKET_LOSS',
-              anomaly: 'PACKET_LOSS',
-              status: 'DEAD_ZONE',
-              reroutedByAgent: false,
-            }
-          : s
-      )
+    const nextShipments: Shipment[] = shipmentsRef.current.map((s) =>
+      s.id === shipmentId
+        ? {
+            ...s,
+            packet_seq: s.packet_seq + 1,
+            deadZoneTicksRemaining: 6,
+            network_status: 'PACKET_LOSS',
+            anomaly: 'PACKET_LOSS',
+            status: 'DEAD_ZONE',
+            reroutedByAgent: false,
+          }
+        : s
     );
+    setShipments(nextShipments);
+    void upsertShipmentsToSupabase(nextShipments);
   }, []);
 
   const handleForceReconnect = useCallback((shipmentId: string) => {
@@ -343,22 +419,22 @@ export default function App() {
       void persistTelemetryToSupabase(burstRows);
     }
 
-    setShipments((prev) =>
-      prev.map((s) =>
-        s.id === shipmentId
-          ? {
-              ...s,
-              packet_seq: s.packet_seq + 1,
-              expected_seq: s.packet_seq + 1,
-              bufferedPackets: [],
-              network_status: 'RECONCILED',
-              anomaly: s.breakdownActive ? 'BREAKDOWN' : 'NORMAL',
-              status: s.breakdownActive ? 'DELAYED' : s.reroutedByAgent ? 'REROUTED' : 'IN_TRANSIT',
-              deadZoneTicksRemaining: 0,
-            }
-          : s
-      )
+    const nextShipments: Shipment[] = shipmentsRef.current.map((s) =>
+      s.id === shipmentId
+        ? {
+            ...s,
+            packet_seq: s.packet_seq + 1,
+            expected_seq: s.packet_seq + 1,
+            bufferedPackets: [],
+            network_status: 'RECONCILED',
+            anomaly: s.breakdownActive ? 'BREAKDOWN' : 'NORMAL',
+            status: s.breakdownActive ? 'DELAYED' : s.reroutedByAgent ? 'REROUTED' : 'IN_TRANSIT',
+            deadZoneTicksRemaining: 0,
+          }
+        : s
     );
+    setShipments(nextShipments);
+    void upsertShipmentsToSupabase(nextShipments);
   }, []);
 
   const handleSimulateBreakdown = useCallback((shipmentId: string) => {
@@ -376,57 +452,57 @@ export default function App() {
       });
     }
 
-    setShipments((prev) =>
-      prev.map((s) => {
-        if (s.id !== shipmentId) return s;
+    const nextShipments: Shipment[] = shipmentsRef.current.map((s) => {
+      if (s.id !== shipmentId) return s;
 
-        const riskEval = evaluateShipmentRisk({
-          lat: s.lat,
-          lng: s.lng,
+      const riskEval = evaluateShipmentRisk({
+        lat: s.lat,
+        lng: s.lng,
+        speed: 0,
+        nominalSpeed: s.targetSpeed,
+        plannedRoute: s.plannedRoute,
+        activeRoute: s.reroutedByAgent && s.alternateRoute ? s.alternateRoute : s.plannedRoute,
+        routeProgress: s.routeProgress,
+        history: s.history,
+        networkStatus: s.network_status,
+        bufferedCount: s.bufferedPackets.length,
+        breakdownActive: true,
+        reroutedByAgent: false,
+      });
+
+      const nextHistory = [
+        ...s.history.slice(-23),
+        {
+          time: new Date().toLocaleTimeString('en-US', {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+          seq: s.packet_seq + 1,
           speed: 0,
-          nominalSpeed: s.targetSpeed,
-          plannedRoute: s.plannedRoute,
-          activeRoute: s.reroutedByAgent && s.alternateRoute ? s.alternateRoute : s.plannedRoute,
-          routeProgress: s.routeProgress,
-          history: s.history,
-          networkStatus: s.network_status,
-          bufferedCount: s.bufferedPackets.length,
-          breakdownActive: true,
-          reroutedByAgent: false,
-        });
+          riskScore: riskEval.delayRiskScore,
+          cargoTemp: s.cargo_temp,
+          packetLoss: false,
+        },
+      ];
 
-        const nextHistory = [
-          ...s.history.slice(-23),
-          {
-            time: new Date().toLocaleTimeString('en-US', {
-              hour12: false,
-              hour: '2-digit',
-              minute: '2-digit',
-              second: '2-digit',
-            }),
-            seq: s.packet_seq + 1,
-            speed: 0,
-            riskScore: riskEval.delayRiskScore,
-            cargoTemp: s.cargo_temp,
-            packetLoss: false,
-          },
-        ];
-
-        return {
-          ...s,
-          packet_seq: s.packet_seq + 1,
-          expected_seq: s.packet_seq + 1,
-          speed: 0,
-          breakdownActive: true,
-          reroutedByAgent: false,
-          status: 'DELAYED',
-          anomaly: 'BREAKDOWN',
-          delayRiskScore: riskEval.delayRiskScore,
-          riskBreakdown: riskEval.breakdown,
-          history: nextHistory,
-        };
-      })
-    );
+      return {
+        ...s,
+        packet_seq: s.packet_seq + 1,
+        expected_seq: s.packet_seq + 1,
+        speed: 0,
+        breakdownActive: true,
+        reroutedByAgent: false,
+        status: 'DELAYED',
+        anomaly: 'BREAKDOWN',
+        delayRiskScore: riskEval.delayRiskScore,
+        riskBreakdown: riskEval.breakdown,
+        history: nextHistory,
+      };
+    });
+    setShipments(nextShipments);
+    void upsertShipmentsToSupabase(nextShipments);
   }, []);
 
   const handleTriggerAutonomousReroute = useCallback(
@@ -443,21 +519,37 @@ export default function App() {
   );
 
   const handleCreateShipment = useCallback((newShipment: Shipment) => {
-    setShipments((prev) => [...prev, newShipment]);
-    setBranches((prev) =>
-      prev.map((b) =>
-        b.id === newShipment.originBranchId
-          ? {
-              ...b,
-              inventoryReams: Math.max(0, b.inventoryReams - newShipment.reamsCount),
-            }
-          : b
-      )
+    const nextShipments = [...shipmentsRef.current, newShipment];
+    const nextBranches = branchesRef.current.map((b) =>
+      b.id === newShipment.originBranchId
+        ? {
+            ...b,
+            inventoryReams: Math.max(0, b.inventoryReams - newShipment.reamsCount),
+          }
+        : b
     );
+
+    setShipments(nextShipments);
+    setBranches(nextBranches);
+    setWarehouseInventory((prev) => {
+      const next = prev.map((rec) =>
+        rec.branch_id === newShipment.originBranchId
+          ? {
+              ...rec,
+              current_reams: Math.max(0, rec.current_reams - newShipment.reamsCount),
+              last_synced_at: new Date().toISOString(),
+            }
+          : rec
+      );
+      void syncWarehouseInventoryToSupabase(next);
+      return next;
+    });
     setNextShipmentNumber((n) => n + 1);
     setSelectedShipmentId(newShipment.id);
     setActiveTab('telemetry');
 
+    void upsertBranchesToSupabase(nextBranches);
+    void upsertShipmentsToSupabase(nextShipments);
     void persistTelemetryToSupabase({
       shipmentId: newShipment.id,
       packet_seq: newShipment.packet_seq,
@@ -478,12 +570,22 @@ export default function App() {
     }
     autoHealTimerRef.current.clear();
 
-    setBranches(createInitialBranches());
-    setShipments(createInitialShipments());
+    const freshBranches = createInitialBranches();
+    const freshShipments = createInitialShipments();
+    const freshInventory = createInitialWarehouseInventory(freshBranches);
+    setBranches(freshBranches);
+    setWarehouseInventory(freshInventory);
+    setRestockLogs([]);
+    setShipments(freshShipments);
     setAgentActions([]);
-    setSelectedShipmentId('trknsh1000');
-    setNextShipmentNumber(1005);
+    setSelectedShipmentId('trk100');
+    setSelectedBranchId('SCR');
+    setNextShipmentNumber(105);
     setIsStreaming(true);
+
+    void upsertBranchesToSupabase(freshBranches);
+    void upsertShipmentsToSupabase(freshShipments);
+    void syncWarehouseInventoryToSupabase(freshInventory);
   }, []);
 
   // Derived KPI metrics
@@ -508,6 +610,36 @@ export default function App() {
     [shipments]
   );
 
+  // Checkpoint 2: Live Data Science inventory predictions coupled with CP1 shipment states
+  const branchPredictions = useMemo(
+    () => warehouseInventory.map((rec) => evaluateBranchPrediction(rec, shipments)),
+    [warehouseInventory, shipments]
+  );
+
+  const criticalBranchesCount = useMemo(
+    () => branchPredictions.filter((p) => p.stockoutRiskPct >= 70).length,
+    [branchPredictions]
+  );
+
+  const handleAutoRestockDispatch = useCallback(
+    (branchId: string) => {
+      const targetMetrics = branchPredictions.find((p) => p.branchId === branchId);
+      if (!targetMetrics) return;
+
+      const outcome = runAutoRestockDispatch(targetMetrics, warehouseInventory, branches);
+      setWarehouseInventory(outcome.updatedInventory);
+      setBranches(outcome.updatedBranches);
+      setRestockLogs((prev) => [outcome.recommendation, ...prev]);
+      setAgentActions((prev) => [outcome.agentAction, ...prev]);
+
+      void upsertBranchesToSupabase(outcome.updatedBranches);
+      void syncWarehouseInventoryToSupabase(outcome.updatedInventory);
+      void persistRestockRecommendationToSupabase(outcome.recommendation);
+      void persistAgentActionToSupabase(outcome.agentAction);
+    },
+    [branchPredictions, warehouseInventory, branches]
+  );
+
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#0F172A] text-slate-100 lg:overflow-hidden">
       <TopKpiHeader
@@ -520,6 +652,12 @@ export default function App() {
         selfHealingActive={selfHealingActive}
         cloudSync={cloudSync}
         onOpenCreateShipment={() => setIsCreateModalOpen(true)}
+        onRetryCloudSync={() => {
+          void verifySupabaseConnection();
+          void upsertBranchesToSupabase(branchesRef.current);
+          void upsertShipmentsToSupabase(shipmentsRef.current);
+          void loadWarehouseInventory(branchesRef.current);
+        }}
       />
 
       {/* Split Workspace: 65% Interactive Map | 35% Command Sidebar */}
@@ -547,15 +685,15 @@ export default function App() {
 
         {/* Right Command Sidebar (35% width on desktop) */}
         <aside
-          aria-label="Telemetry, Agent Trace, and Chaos Controls"
+          aria-label="Telemetry, Agent Trace, Chaos Controls, and Inventory Predictor"
           className="w-full lg:w-[35%] flex flex-col min-h-0 bg-[#0D1422]"
         >
-          {/* 3-Tab Segmented Navigation */}
-          <div className="shrink-0 grid grid-cols-3 border-b border-slate-800/90 bg-[#090E1A]">
+          {/* 4-Tab Segmented Navigation */}
+          <div className="shrink-0 flex items-stretch border-b border-slate-800/90 bg-[#090E1A] overflow-x-auto sentry-scroll">
             <button
               type="button"
               onClick={() => setActiveTab('telemetry')}
-              className={`flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'telemetry'
                   ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -568,7 +706,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('agent')}
-              className={`flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'agent'
                   ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -586,7 +724,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('chaos')}
-              className={`flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'chaos'
                   ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -594,6 +732,24 @@ export default function App() {
             >
               <Flame className="h-3.5 w-3.5 shrink-0" />
               <span>Chaos Simulator</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('inventory')}
+              className={`flex-1 min-w-fit flex items-center justify-center gap-1.5 px-2.5 py-2.5 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'inventory'
+                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <PackageCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>Inventory Predictor</span>
+              {criticalBranchesCount > 0 && (
+                <span className="font-mono text-[10px] text-red-400 tabular-nums">
+                  ({criticalBranchesCount})
+                </span>
+              )}
             </button>
           </div>
 
@@ -612,8 +768,13 @@ export default function App() {
                 actions={agentActions}
                 onClearActions={() => setAgentActions([])}
                 onSelectShipment={(id) => {
-                  setSelectedShipmentId(id);
-                  setActiveTab('telemetry');
+                  if (id.endsWith('-INV')) {
+                    setSelectedBranchId(id.replace('-INV', ''));
+                    setActiveTab('inventory');
+                  } else {
+                    setSelectedShipmentId(id);
+                    setActiveTab('telemetry');
+                  }
                 }}
               />
             )}
@@ -630,6 +791,24 @@ export default function App() {
                 onSimulateBreakdown={handleSimulateBreakdown}
                 onTriggerAutonomousReroute={handleTriggerAutonomousReroute}
                 onResetSimulation={handleResetSimulation}
+              />
+            )}
+
+            {activeTab === 'inventory' && (
+              <InventoryPredictorTab
+                predictions={branchPredictions}
+                selectedBranchId={selectedBranchId}
+                onSelectBranch={setSelectedBranchId}
+                inventorySyncSource={inventorySyncSource}
+                inventorySyncNote={inventorySyncNote}
+                restockLogs={restockLogs}
+                onAutoRestockDispatch={handleAutoRestockDispatch}
+                onRefreshInventory={() => void loadWarehouseInventory(branches)}
+                onInspectShipment={(shipmentId) => {
+                  setSelectedShipmentId(shipmentId);
+                  setActiveTab('telemetry');
+                }}
+                onOpenAgentTrace={() => setActiveTab('agent')}
               />
             )}
           </div>
