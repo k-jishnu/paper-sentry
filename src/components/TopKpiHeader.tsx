@@ -1,4 +1,4 @@
-import { Activity, AlertCircle, Cloud, Pause, Play, Radio, ShieldCheck } from 'lucide-react';
+import { AlertCircle, Cloud, Pause, Play, Plus, ShieldCheck } from 'lucide-react';
 import React from 'react';
 import { CloudSyncInfo, verifySupabaseConnection } from '../lib/integrations';
 import { Shipment } from '../lib/types';
@@ -12,6 +12,7 @@ interface TopKpiHeaderProps {
   onToggleStreaming: () => void;
   selfHealingActive: boolean;
   cloudSync: CloudSyncInfo;
+  onOpenCreateShipment: () => void;
 }
 
 export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
@@ -23,6 +24,7 @@ export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
   onToggleStreaming,
   selfHealingActive,
   cloudSync,
+  onOpenCreateShipment,
 }) => {
   const alertCount = shipments.filter(
     (s) => s.anomaly !== 'NORMAL' || s.delayRiskScore >= 70
@@ -47,44 +49,42 @@ export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
     avgRiskScore < 35 ? 'Nominal' : avgRiskScore < 70 ? 'Elevated' : 'Critical';
 
   return (
-    <header className="shrink-0 border-b border-slate-800 bg-[#0B1220]">
+    <header className="shrink-0 border-b border-slate-800/90 bg-[#090E1A]">
       {/* Single-row Command Top Bar */}
-      <div className="flex items-center justify-between gap-6 px-5 py-3 border-b border-slate-800/80">
-        <div className="flex items-center gap-4 min-w-0">
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-400">
-              <ShieldCheck className="h-4 w-4" />
-            </div>
-            <span className="font-display text-base font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0">
+      <div className="flex items-center justify-between gap-6 px-5 py-2.5 border-b border-slate-800/80">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <ShieldCheck className="h-4 w-4 text-amber-400" />
+            <span className="font-display text-sm font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0">
               PAPER-SENTRY
             </span>
           </div>
-          <span className="hidden sm:inline text-slate-600 select-none">/</span>
-          <span className="hidden sm:inline text-xs font-medium text-slate-400 truncate">
-            Dunder Mifflin Supply Chain Command Center
+          <span className="hidden sm:inline h-3.5 w-px bg-slate-800" aria-hidden="true" />
+          <span className="hidden sm:inline text-xs text-slate-400 truncate">
+            Dunder Mifflin Northeast Logistics
           </span>
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
-          {/* Supabase Cloud Sync Status Badge (click to re-verify connection) */}
+          {/* Supabase Cloud Sync Status Button */}
           <button
             type="button"
             onClick={() => void verifySupabaseConnection()}
             title={cloudSync.lastError ?? 'Supabase Telemetry Sync (click to re-check)'}
-            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-mono font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-mono font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               cloudSync.status === 'synced'
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/15'
                 : cloudSync.status === 'error'
-                  ? 'border-red-500/50 bg-red-500/15 text-red-300 hover:bg-red-500/25'
+                  ? 'border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
                   : cloudSync.status === 'syncing'
-                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                    : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                    ? 'border-sky-500/30 bg-sky-500/10 text-sky-300'
+                    : 'border-slate-800 bg-slate-900 text-slate-400'
             }`}
           >
             {cloudSync.status === 'error' ? (
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <AlertCircle className="h-3 w-3 shrink-0" />
             ) : (
-              <Cloud className="h-3.5 w-3.5 shrink-0" />
+              <Cloud className="h-3 w-3 shrink-0" />
             )}
             <span>
               {cloudSync.status === 'synced'
@@ -97,25 +97,30 @@ export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
             </span>
           </button>
 
+          {/* System Mode Indicator */}
           <div
-            className={`inline-flex items-center gap-2 rounded border px-2.5 py-1 text-xs font-mono font-medium whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-mono font-medium whitespace-nowrap shrink-0 ${
               !isStreaming
-                ? 'border-slate-700 bg-slate-800/60 text-slate-400'
+                ? 'border-slate-800 bg-slate-900 text-slate-400'
                 : selfHealingActive
-                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
             }`}
           >
-            <Radio
-              className={`h-3.5 w-3.5 ${
-                isStreaming ? 'animate-pulse' : ''
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                !isStreaming
+                  ? 'bg-slate-500'
+                  : selfHealingActive
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-emerald-400 animate-pulse'
               }`}
             />
             <span>
               {!isStreaming
-                ? 'STREAM PAUSED'
+                ? 'PAUSED'
                 : selfHealingActive
-                  ? 'SELF-HEALING ACTIVE'
+                  ? 'SELF-HEALING'
                   : 'LIVE TELEMETRY'}
             </span>
           </div>
@@ -123,95 +128,106 @@ export const TopKpiHeader: React.FC<TopKpiHeaderProps> = ({
           <button
             type="button"
             onClick={onToggleStreaming}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:border-slate-600 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            className="inline-flex items-center gap-1.5 rounded border border-slate-700/90 bg-slate-900 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:border-slate-600 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
           >
             {isStreaming ? (
               <>
-                <Pause className="h-3.5 w-3.5 text-slate-400" />
-                <span>Pause Feed</span>
+                <Pause className="h-3 w-3 text-slate-400" />
+                <span>Pause</span>
               </>
             ) : (
               <>
-                <Play className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Resume Feed</span>
+                <Play className="h-3 w-3 text-emerald-400" />
+                <span>Resume</span>
               </>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenCreateShipment}
+            className="inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Add Shipment</span>
           </button>
         </div>
       </div>
 
-      {/* 5-Column KPI Telemetry Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-5 divide-y md:divide-y-0 md:divide-x divide-slate-800 bg-[#0F172A]">
-        <div className="px-5 py-3">
+      {/* 5-Column KPI Strip */}
+      <div className="grid grid-cols-2 md:grid-cols-5 divide-y md:divide-y-0 md:divide-x divide-slate-800/80 bg-[#0D1422]">
+        <div className="px-5 py-2.5">
           <div className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
             Active Shipments
           </div>
-          <div className="mt-1 flex items-baseline justify-between gap-2">
-            <span className="font-mono text-xl font-semibold text-slate-50 tabular-nums">
+          <div className="mt-0.5 flex items-baseline justify-between gap-2">
+            <span className="font-mono text-lg font-semibold text-slate-50 tabular-nums">
               {shipments.length}
             </span>
-            <span className="text-xs text-slate-400 font-mono tabular-nums truncate">
+            <span className="text-[11px] font-mono tabular-nums truncate">
               {alertCount > 0 ? (
                 <span className="text-red-400">{alertCount} alert</span>
               ) : reroutedCount > 0 ? (
                 <span className="text-amber-400">{reroutedCount} rerouted</span>
               ) : (
-                <span className="text-emerald-400">All nominal</span>
+                <span className="text-emerald-400">Nominal</span>
               )}
             </span>
           </div>
         </div>
 
-        <div className="px-5 py-3">
+        <div className="px-5 py-2.5">
           <div className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
-            Network Packet Integrity
+            Packet Integrity
           </div>
-          <div className="mt-1 flex items-baseline justify-between gap-2">
-            <span className={`font-mono text-xl font-semibold tabular-nums ${integrityColor}`}>
+          <div className="mt-0.5 flex items-baseline justify-between gap-2">
+            <span className={`font-mono text-lg font-semibold tabular-nums ${integrityColor}`}>
               {packetIntegrity.toFixed(1)}%
             </span>
-            <span className="text-xs text-slate-400 whitespace-nowrap">
-              {packetIntegrity >= 97 ? 'MQTT Synced' : 'Buffer Active'}
+            <span className="text-[11px] text-slate-400 whitespace-nowrap">
+              {packetIntegrity >= 97 ? 'Synced' : 'Buffering'}
             </span>
           </div>
         </div>
 
-        <div className="px-5 py-3">
+        <div className="px-5 py-2.5">
           <div className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
-            Avg Delay Risk Score
+            Avg Delay Risk
           </div>
-          <div className="mt-1 flex items-baseline justify-between gap-2">
-            <span className={`font-mono text-xl font-semibold tabular-nums ${riskColor}`}>
+          <div className="mt-0.5 flex items-baseline justify-between gap-2">
+            <span className={`font-mono text-lg font-semibold tabular-nums ${riskColor}`}>
               {avgRiskScore}%
             </span>
-            <span className="text-xs text-slate-400 whitespace-nowrap">
+            <span className="text-[11px] text-slate-400 whitespace-nowrap">
               {riskLabel}
             </span>
           </div>
         </div>
 
-        <div className="px-5 py-3">
+        <div className="px-5 py-2.5">
           <div className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
             Autonomous AI Actions
           </div>
-          <div className="mt-1 flex items-baseline justify-between gap-2">
-            <span className="font-mono text-xl font-semibold text-amber-400 tabular-nums">
+          <div className="mt-0.5 flex items-baseline justify-between gap-2">
+            <span className="font-mono text-lg font-semibold text-amber-400 tabular-nums">
               {aiActionsCount}
             </span>
-            <span className="text-xs text-slate-400 whitespace-nowrap">
+            <span className="text-[11px] text-slate-400 whitespace-nowrap">
               {aiActionsCount === 0 ? 'Standby' : 'Executed'}
             </span>
           </div>
         </div>
 
-        <div className="col-span-2 md:col-span-1 px-5 py-3 flex flex-col justify-center">
+        <div className="col-span-2 md:col-span-1 px-5 py-2.5">
           <div className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
-            Command Loop
+            Pipeline Loop
           </div>
-          <div className="mt-1 flex items-center gap-2">
-            <Activity className="h-4 w-4 text-emerald-400 shrink-0" />
+          <div className="mt-0.5 flex items-baseline justify-between gap-2">
             <span className="font-mono text-xs font-medium text-slate-200 truncate">
-              Cloud · Net · ML · Agent
+              Net · Cloud · ML · AI
+            </span>
+            <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+              1.4s
             </span>
           </div>
         </div>

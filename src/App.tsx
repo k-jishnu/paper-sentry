@@ -2,6 +2,7 @@ import { Activity, Bot, Flame } from 'lucide-react';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentTraceTab } from './components/AgentTraceTab';
 import { ChaosSimulatorTab } from './components/ChaosSimulatorTab';
+import { CreateShipmentModal } from './components/CreateShipmentModal';
 import { TelemetryRiskTab } from './components/TelemetryRiskTab';
 import { TopKpiHeader } from './components/TopKpiHeader';
 import { runAutonomousAgentMitigation } from './lib/agentEngine';
@@ -30,12 +31,14 @@ type SidebarTab = 'telemetry' | 'agent' | 'chaos';
 export default function App() {
   const [branches, setBranches] = useState<Branch[]>(() => createInitialBranches());
   const [shipments, setShipments] = useState<Shipment[]>(() => createInitialShipments());
-  const [selectedShipmentId, setSelectedShipmentId] = useState<string>('DM-101');
+  const [selectedShipmentId, setSelectedShipmentId] = useState<string>('trknsh1000');
   const [activeTab, setActiveTab] = useState<SidebarTab>('telemetry');
   const [agentActions, setAgentActions] = useState<AgentAction[]>([]);
   const [isStreaming, setIsStreaming] = useState<boolean>(true);
   const [autoHealEnabled, setAutoHealEnabled] = useState<boolean>(true);
   const [cloudSync, setCloudSync] = useState<CloudSyncInfo>(() => getCloudSyncInfo());
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
+  const [nextShipmentNumber, setNextShipmentNumber] = useState<number>(1005);
 
   useEffect(() => {
     const unsubscribe = subscribeCloudSyncStatus(setCloudSync);
@@ -439,6 +442,36 @@ export default function App() {
     [executeMitigation]
   );
 
+  const handleCreateShipment = useCallback((newShipment: Shipment) => {
+    setShipments((prev) => [...prev, newShipment]);
+    setBranches((prev) =>
+      prev.map((b) =>
+        b.id === newShipment.originBranchId
+          ? {
+              ...b,
+              inventoryReams: Math.max(0, b.inventoryReams - newShipment.reamsCount),
+            }
+          : b
+      )
+    );
+    setNextShipmentNumber((n) => n + 1);
+    setSelectedShipmentId(newShipment.id);
+    setActiveTab('telemetry');
+
+    void persistTelemetryToSupabase({
+      shipmentId: newShipment.id,
+      packet_seq: newShipment.packet_seq,
+      network_status: newShipment.network_status,
+      lat: newShipment.lat,
+      lng: newShipment.lng,
+      speed: newShipment.speed,
+      cargo_temp: newShipment.cargo_temp,
+      timestamp: newShipment.lastUpdated,
+      risk_score: newShipment.delayRiskScore,
+      geofence_status: 'SAFE',
+    });
+  }, []);
+
   const handleResetSimulation = useCallback(() => {
     for (const t of autoHealTimerRef.current.values()) {
       window.clearTimeout(t);
@@ -448,7 +481,8 @@ export default function App() {
     setBranches(createInitialBranches());
     setShipments(createInitialShipments());
     setAgentActions([]);
-    setSelectedShipmentId('DM-101');
+    setSelectedShipmentId('trknsh1000');
+    setNextShipmentNumber(1005);
     setIsStreaming(true);
   }, []);
 
@@ -485,6 +519,7 @@ export default function App() {
         onToggleStreaming={() => setIsStreaming((v) => !v)}
         selfHealingActive={selfHealingActive}
         cloudSync={cloudSync}
+        onOpenCreateShipment={() => setIsCreateModalOpen(true)}
       />
 
       {/* Split Workspace: 65% Interactive Map | 35% Command Sidebar */}
@@ -513,16 +548,16 @@ export default function App() {
         {/* Right Command Sidebar (35% width on desktop) */}
         <aside
           aria-label="Telemetry, Agent Trace, and Chaos Controls"
-          className="w-full lg:w-[35%] flex flex-col min-h-0 bg-[#0F172A]"
+          className="w-full lg:w-[35%] flex flex-col min-h-0 bg-[#0D1422]"
         >
           {/* 3-Tab Segmented Navigation */}
-          <div className="shrink-0 grid grid-cols-3 border-b border-slate-800 bg-[#0B1220]">
+          <div className="shrink-0 grid grid-cols-3 border-b border-slate-800/90 bg-[#090E1A]">
             <button
               type="button"
               onClick={() => setActiveTab('telemetry')}
-              className={`flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                 activeTab === 'telemetry'
-                  ? 'border-amber-400 text-slate-50 bg-[#0F172A]'
+                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -533,9 +568,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('agent')}
-              className={`flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                 activeTab === 'agent'
-                  ? 'border-amber-400 text-slate-50 bg-[#0F172A]'
+                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -551,9 +586,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('chaos')}
-              className={`flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                 activeTab === 'chaos'
-                  ? 'border-amber-400 text-slate-50 bg-[#0F172A]'
+                  ? 'border-amber-400 text-slate-50 bg-[#0D1422]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -600,6 +635,14 @@ export default function App() {
           </div>
         </aside>
       </main>
+
+      <CreateShipmentModal
+        isOpen={isCreateModalOpen}
+        onClose={() => setIsCreateModalOpen(false)}
+        branches={branches}
+        nextNumericId={nextShipmentNumber}
+        onCreateShipment={handleCreateShipment}
+      />
     </div>
   );
 }

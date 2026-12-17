@@ -1,3 +1,4 @@
+import { haversineDistanceMiles } from './mlRiskEngine';
 import { Branch, LatLng, Shipment, TelemetryHistoryPoint } from './types';
 
 /**
@@ -68,6 +69,14 @@ export const INITIAL_BRANCHES: Branch[] = [
 ];
 
 /**
+ * Formats shipment/truck ID using convention: trk<branch><id>
+ * Example: trknsh1000 (trk = truck, nsh = Nashua, NH, 1000 = numeric id)
+ */
+export function formatTruckShipmentId(destinationBranchId: string, numericId: number): string {
+  return `trk${destinationBranchId.toLowerCase()}${numericId}`;
+}
+
+/**
  * Helper to interpolate a point along a multi-waypoint polyline at progress t in [0, 1].
  */
 export function interpolateAlongRoute(
@@ -88,7 +97,7 @@ export function interpolateAlongRoute(
   for (let i = 0; i < route.length - 1; i++) {
     const dLat = route[i + 1].lat - route[i].lat;
     const dLng = route[i + 1].lng - route[i].lng;
-    const len = Math.sqrt(dLat * dLat + dLng * dLng);
+    const len = Math.sqrt(dLat * dLat + dLng * dyOrFallback(dLng));
     segmentLengths.push(len);
     totalLength += len;
   }
@@ -117,6 +126,10 @@ export function interpolateAlongRoute(
 
   const last = route[route.length - 1];
   return { lat: last.lat, lng: last.lng, headingDeg: 0 };
+}
+
+function dyOrFallback(val: number): number {
+  return val * val;
 }
 
 function seedHistory(baseSpeed: number, baseTemp: number, startSeq: number): TelemetryHistoryPoint[] {
@@ -163,37 +176,11 @@ interface RawRouteSpec {
 
 const RAW_SHIPMENTS: RawRouteSpec[] = [
   {
-    id: 'DM-101',
-    cargo: '10,000 Reams Premium Bond',
-    reamsCount: 10000,
-    driver: 'Darryl Philbin',
-    truckUnit: 'TRK-04',
-    originBranchId: 'SCR',
-    destinationBranchId: 'STM',
-    originName: 'Scranton, PA',
-    destinationName: 'Stamford, CT',
-    // I-84 Corridor across Pocono Mtns -> Hudson Valley -> CT
-    plannedRoute: [
-      { lat: 41.409, lng: -75.6624 },
-      { lat: 41.365, lng: -75.28 },
-      { lat: 41.32, lng: -74.805 },
-      { lat: 41.45, lng: -74.42 },
-      { lat: 41.503, lng: -74.01 },
-      { lat: 41.39, lng: -73.65 },
-      { lat: 41.0534, lng: -73.5387 },
-    ],
-    initialProgress: 0.36,
-    baseSpeed: 62,
-    baseTemp: 64.5,
-    startSeq: 1040,
-    baselineEtaMinutes: 145,
-  },
-  {
-    id: 'DM-102',
+    id: 'trknsh1000',
     cargo: 'Sabre Printer Paper (Palette B)',
     reamsCount: 8500,
     driver: 'Roy Anderson',
-    truckUnit: 'TRK-09',
+    truckUnit: 'TRK-NSH-00',
     originBranchId: 'UTC',
     destinationBranchId: 'NSH',
     originName: 'Utica, NY',
@@ -215,11 +202,37 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 190,
   },
   {
-    id: 'DM-103',
+    id: 'trkstm1001',
+    cargo: '10,000 Reams Premium Bond',
+    reamsCount: 10000,
+    driver: 'Darryl Philbin',
+    truckUnit: 'TRK-STM-01',
+    originBranchId: 'SCR',
+    destinationBranchId: 'STM',
+    originName: 'Scranton, PA',
+    destinationName: 'Stamford, CT',
+    // I-84 Corridor across Pocono Mtns -> Hudson Valley -> CT
+    plannedRoute: [
+      { lat: 41.409, lng: -75.6624 },
+      { lat: 41.365, lng: -75.28 },
+      { lat: 41.32, lng: -74.805 },
+      { lat: 41.45, lng: -74.42 },
+      { lat: 41.503, lng: -74.01 },
+      { lat: 41.39, lng: -73.65 },
+      { lat: 41.0534, lng: -73.5387 },
+    ],
+    initialProgress: 0.36,
+    baseSpeed: 62,
+    baseTemp: 64.5,
+    startSeq: 1040,
+    baselineEtaMinutes: 145,
+  },
+  {
+    id: 'trkscr1002',
     cargo: 'Dunder Mifflin Recycled Copy 20lb',
     reamsCount: 12000,
     driver: 'Lonny Collins',
-    truckUnit: 'TRK-12',
+    truckUnit: 'TRK-SCR-02',
     originBranchId: 'AKR',
     destinationBranchId: 'SCR',
     originName: 'Akron, OH',
@@ -241,11 +254,11 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 215,
   },
   {
-    id: 'DM-104',
+    id: 'trknsh1003',
     cargo: 'Executive Cardstock & Stationery',
     reamsCount: 6200,
     driver: 'Hidetoshi Hasagawa',
-    truckUnit: 'TRK-07',
+    truckUnit: 'TRK-NSH-03',
     originBranchId: 'STM',
     destinationBranchId: 'NSH',
     originName: 'Stamford, CT',
@@ -267,11 +280,11 @@ const RAW_SHIPMENTS: RawRouteSpec[] = [
     baselineEtaMinutes: 165,
   },
   {
-    id: 'DM-105',
+    id: 'trkutc1004',
     cargo: 'High-Gloss Brochure Stock',
     reamsCount: 7400,
     driver: 'Glenn Vance',
-    truckUnit: 'TRK-15',
+    truckUnit: 'TRK-UTC-04',
     originBranchId: 'SCR',
     destinationBranchId: 'UTC',
     originName: 'Scranton, PA',
@@ -343,6 +356,104 @@ export function createInitialShipments(): Shipment[] {
       reroutedByAgent: false,
     };
   });
+}
+
+export interface NewShipmentParams {
+  originBranch: Branch;
+  destinationBranch: Branch;
+  cargo: string;
+  reamsCount: number;
+  driver: string;
+  numericId: number;
+}
+
+/**
+ * Creates a live, telemetry-ready Shipment with a curved highway corridor between any two branches.
+ */
+export function buildNewShipment(params: NewShipmentParams): Shipment {
+  const { originBranch, destinationBranch, cargo, reamsCount, driver, numericId } = params;
+  const id = formatTruckShipmentId(destinationBranch.id, numericId);
+
+  const midLat = (originBranch.lat + destinationBranch.lat) / 2;
+  const midLng = (originBranch.lng + destinationBranch.lng) / 2;
+  const dLat = destinationBranch.lat - originBranch.lat;
+  const dLng = destinationBranch.lng - originBranch.lng;
+
+  const plannedRoute: LatLng[] = [
+    { lat: originBranch.lat, lng: originBranch.lng },
+    {
+      lat: originBranch.lat + dLat * 0.25 + dLng * 0.03,
+      lng: originBranch.lng + dLng * 0.25 - dLat * 0.03,
+    },
+    {
+      lat: midLat + dLng * 0.04,
+      lng: midLng - dLat * 0.04,
+    },
+    {
+      lat: originBranch.lat + dLat * 0.75 + dLng * 0.02,
+      lng: originBranch.lng + dLng * 0.75 - dLat * 0.02,
+    },
+    { lat: destinationBranch.lat, lng: destinationBranch.lng },
+  ];
+
+  const initialProgress = 0.05;
+  const pos = interpolateAlongRoute(plannedRoute, initialProgress);
+  const miles = Math.max(
+    45,
+    haversineDistanceMiles(
+      { lat: originBranch.lat, lng: originBranch.lng },
+      { lat: destinationBranch.lat, lng: destinationBranch.lng }
+    ) * 1.18
+  );
+  const baseSpeed = 62;
+  const baseTemp = 64.0;
+  const startSeq = 6000 + numericId;
+  const remainingEta = Math.max(20, Math.round((miles / baseSpeed) * 60 * (1 - initialProgress)));
+  const nowIso = new Date().toISOString();
+
+  return {
+    id,
+    cargo: cargo.trim() || '20lb Premium Copy Paper',
+    reamsCount: Math.max(100, reamsCount),
+    driver: driver.trim() || 'Kevin Malone',
+    truckUnit: `TRK-${destinationBranch.id}-${String(numericId).slice(-2)}`,
+    originBranchId: originBranch.id,
+    destinationBranchId: destinationBranch.id,
+    originName: `${originBranch.city}, ${originBranch.state}`,
+    destinationName: `${destinationBranch.city}, ${destinationBranch.state}`,
+    status: 'IN_TRANSIT',
+    anomaly: 'NORMAL',
+    plannedRoute,
+    routeProgress: initialProgress,
+    lat: pos.lat,
+    lng: pos.lng,
+    headingDeg: pos.headingDeg,
+    speed: baseSpeed,
+    targetSpeed: baseSpeed,
+    cargo_temp: baseTemp,
+    packet_seq: startSeq,
+    expected_seq: startSeq,
+    network_status: 'CONNECTED',
+    droppedPacketsCount: 0,
+    totalPacketsExpected: 60,
+    bufferedPackets: [],
+    deadZoneTicksRemaining: 0,
+    breakdownActive: false,
+    delayRiskScore: 10,
+    riskBreakdown: {
+      routeDeviationMiles: 0.1,
+      routeDeviationScore: 1,
+      speedZScore: 0.08,
+      speedAnomalyScore: 2,
+      networkIntegrityPenalty: 0,
+      predictedEtaMinutes: remainingEta,
+      baselineEtaMinutes: remainingEta,
+      etaDeltaMinutes: 0,
+    },
+    history: seedHistory(baseSpeed, baseTemp, startSeq),
+    lastUpdated: nowIso,
+    reroutedByAgent: false,
+  };
 }
 
 export function createInitialBranches(): Branch[] {

@@ -27,14 +27,14 @@ export const AgentTraceTab: React.FC<AgentTraceTabProps> = ({
   onSelectShipment,
 }) => {
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-xs font-medium text-slate-200">
-            Autonomous Dispatcher Trace
+            Autonomous Dispatcher Log
           </div>
-          <div className="text-[11px] text-slate-400">
-            Triggers automatically on Risk &gt; 70% or manual dispatch
+          <div className="text-[11px] text-slate-500">
+            Executes on Dead Zone, Breakdown, or Risk &gt; 70%
           </div>
         </div>
 
@@ -42,7 +42,7 @@ export const AgentTraceTab: React.FC<AgentTraceTabProps> = ({
           <button
             type="button"
             onClick={onClearActions}
-            className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#0B111E] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
           >
             <Trash2 className="h-3 w-3" />
             <span>Clear</span>
@@ -51,26 +51,26 @@ export const AgentTraceTab: React.FC<AgentTraceTabProps> = ({
       </div>
 
       {actions.length === 0 ? (
-        <div className="rounded border border-slate-800 bg-[#0B1220] p-6 text-center space-y-2">
-          <Bot className="h-7 w-7 text-slate-500 mx-auto" />
-          <div className="text-sm font-medium text-slate-200">
-            Dispatcher Agent on Standby
+        <div className="rounded border border-slate-800/90 bg-[#0B111E] p-6 text-center space-y-2">
+          <Bot className="h-6 w-6 text-slate-500 mx-auto" />
+          <div className="text-xs font-medium text-slate-200">
+            Dispatcher on Standby
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            All active Dunder Mifflin shipments are within nominal risk thresholds. Use the{' '}
-            <span className="text-amber-400 font-medium">Chaos Simulator</span> tab to inject a
-            breakdown or trigger an autonomous reroute.
+            All shipments are operating nominally. Inject a fault from{' '}
+            <span className="text-amber-400 font-medium">Chaos Simulator</span> to view live
+            agent reasoning.
           </p>
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3">
           {actions.map((act) => (
             <div
               key={act.id}
-              className="rounded border border-slate-800 bg-[#0B1220] overflow-hidden"
+              className="rounded border border-slate-800/90 bg-[#0B111E] overflow-hidden"
             >
               {/* Action Header */}
-              <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-900/60">
+              <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-[#090E1A]">
                 <button
                   type="button"
                   onClick={() => onSelectShipment(act.shipmentId)}
@@ -78,7 +78,7 @@ export const AgentTraceTab: React.FC<AgentTraceTabProps> = ({
                 >
                   {act.shipmentId} · {act.id}
                 </button>
-                <span className="font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
+                <span className="font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
                   {new Date(act.timestamp).toLocaleTimeString('en-US', {
                     hour12: false,
                     hour: '2-digit',
@@ -88,26 +88,26 @@ export const AgentTraceTab: React.FC<AgentTraceTabProps> = ({
                 </span>
               </div>
 
-              {/* Structured [OBSERVE] -> [REASON] -> [TOOL_CALL] -> [RESULT] Terminal */}
-              <div className="p-3 font-mono text-[11px] leading-snug space-y-1.5 bg-[#090F1B]">
+              {/* Column-Aligned [OBSERVE] -> [REASON] -> [TOOL_CALL] -> [RESULT] Log */}
+              <div className="p-3 font-mono text-[11px] leading-snug space-y-1.5 bg-[#070B14]">
                 {act.reasoning_trace.map((step, idx) => (
-                  <div key={idx} className="break-words">
-                    <span className={`font-semibold mr-1.5 ${getPhaseStyle(step.phase)}`}>
+                  <div key={idx} className="grid grid-cols-[84px_1fr] gap-2 items-baseline">
+                    <span className={`font-semibold whitespace-nowrap ${getPhaseStyle(step.phase)}`}>
                       [{step.phase}]
                     </span>
-                    <span className="text-slate-200">{step.content}</span>
+                    <span className="text-slate-200 break-words">{step.content}</span>
                   </div>
                 ))}
               </div>
 
-              {/* Dunder Mifflin Corporate Incident Memo */}
-              <div className="border-t border-slate-800 px-3 py-2.5 bg-[#0F172A]/70 space-y-1">
+              {/* Compact Dispatch Memo */}
+              <div className="border-t border-slate-800/80 px-3 py-2.5 bg-[#0B111E] space-y-1">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-200 truncate">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-slate-200 truncate">
                     <FileText className="h-3 w-3 text-amber-400 shrink-0" />
                     <span className="truncate">{act.corporate_memo.subject}</span>
                   </span>
-                  <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                  <span className="font-mono text-[10px] text-slate-500 shrink-0">
                     To: {act.corporate_memo.to}
                   </span>
                 </div>
